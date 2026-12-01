@@ -55,10 +55,14 @@ function resolveEmailService(container: MedusaContainer): EmailService {
       if (svc) return svc;
     } catch (_) {}
   }
-  const deps =
-    container && typeof (container as any).resolve === "function" && (container as any).cradle
-      ? (container as any).cradle
-      : container;
+  let deps: any = container;
+  try {
+    if (container && typeof (container as any).resolve === "function" && (container as any).cradle) {
+      deps = (container as any).cradle;
+    }
+  } catch (_) {
+    deps = container;
+  }
   return new EmailService(deps);
 }
 

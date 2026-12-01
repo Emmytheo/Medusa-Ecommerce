@@ -119,10 +119,15 @@ export class EmailService extends TransactionBaseService {
 
   constructor(container: any) {
     let deps: any = {};
-    if (container && typeof container.resolve === "function" && container.cradle) {
-      deps = container.cradle;
-    } else if (container) {
-      deps = container;
+    if (container) {
+      let isAwilixContainer = false;
+      try {
+        isAwilixContainer =
+          typeof container.resolve === "function" && Boolean(container.cradle);
+      } catch (_) {
+        isAwilixContainer = false;
+      }
+      deps = isAwilixContainer ? container.cradle : container;
     }
     super(deps);
     let resolvedLogger: Logger | Console = console;
