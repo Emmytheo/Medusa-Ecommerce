@@ -36,6 +36,7 @@ import WalletPaymentProcessorService from "src/services/wallet-payment-processor
 import { Store } from "../models/store";
 import OrderService from "../services/order";
 import ProductService from "../services/product";
+import EmailService from "../services/email-service";
 import UserRepository from "src/repositories/user";
 import StoreRepository from "src/repositories/store";
 
@@ -47,9 +48,73 @@ type WorkflowInput = {
   id: string;
 };
 
+function resolveEmailService(container: MedusaContainer): EmailService {
+  for (const key of ["emailService", "emailServiceService"]) {
+    try {
+      const svc = container.resolve(key);
+      if (svc) return svc;
+    } catch (_) {}
+  }
+  return new EmailService((container as any).cradle || container);
+}
+
+async function convertCurrencyViaDb(
+  manager: any,
+  amountMajor: number,
+  fromCurrency: string,
+  toCurrency: string
+): Promise<{ convertedAmount: number; targetCurrency: string; fxRate: number; converted: boolean }> {
+  const from = (fromCurrency || "ngn").toLowerCase();
+  const to = (toCurrency || from).toLowerCase();
+  if (from === to) {
+    return {
+      convertedAmount: Number(amountMajor.toFixed(2)),
+      targetCurrency: to,
+      fxRate: 1,
+      converted: true,
+    };
+  }
+
+  try {
+    const rows = await manager.query(
+      `SELECT UPPER(currency_code) AS code, average_rate FROM public.exchange_rate WHERE UPPER(currency_code) IN ($1, $2)`,
+      [from.toUpperCase(), to.toUpperCase()]
+    );
+    const rateMap: Record<string, number> = { USD: 1 };
+    for (const r of rows || []) {
+      const code = String(r.code || "").toUpperCase();
+      const rate = Number(r.average_rate);
+      if (code && Number.isFinite(rate) && rate > 0) {
+        rateMap[code] = rate;
+      }
+    }
+    const fromRate = rateMap[from.toUpperCase()];
+    const toRate = rateMap[to.toUpperCase()];
+    if (fromRate > 0 && toRate > 0) {
+      const fxRate = toRate / fromRate;
+      return {
+        convertedAmount: Number((amountMajor * fxRate).toFixed(2)),
+        targetCurrency: to,
+        fxRate,
+        converted: true,
+      };
+    }
+  } catch (_) {}
+
+  // Never credit an unconverted amount into a mismatched currency account
+  return {
+    convertedAmount: Number(amountMajor.toFixed(2)),
+    targetCurrency: from,
+    fxRate: 1,
+    converted: false,
+  };
+}
+
 const splitOrder = createStep("splitOrder", async (input: WorkflowInput, context) => {
   const container: MedusaContainer = context.container;
   const logger: Logger = container.resolve("logger");
+  const manager: any = container.resolve("manager");
+  const emailService: EmailService = resolveEmailService(container);
   const exchangeRateService: ExchangeRateService = container.resolve(
     "exchangeRateService"
   );
@@ -83,9 +148,9 @@ const splitOrder = createStep("splitOrder", async (input: WorkflowInput, context
   const walletPaymentProcessorService: WalletPaymentProcessorService =
     container.resolve("walletPaymentProcessorService");
 
-  async function findUserByStoreId(store_id: string): Promise<User | null> {
-    const result = await userRepository.findOne({ where: { store_id } });
-    return result;
+  async function findUsersByStoreId(store_id: string): Promise<User[]> {
+    const users = await userRepository.find({ where: { store_id } });
+    return users || [];
   }
 
   async function getStore(store_id: string): Promise<Store | null> {
@@ -123,29 +188,109 @@ const splitOrder = createStep("splitOrder", async (input: WorkflowInput, context
     );
   }
 
-  console.log(`Parent Order received: ${input}`);
+  console.log(`Parent Order received: ${input.id}`);
   try {
-    // Retrieve order
-    const order: Order = await orderService.retrieve(input.id, {
-      relations: [
+    // Retrieve parent order with totals and relations for both splitting and confirmation email
+    const orderRelations = [
       "items",
       "items.variant",
       "cart",
       "shipping_methods",
+      "shipping_methods.shipping_option",
+      "shipping_address",
+      "billing_address",
+      "customer",
       "payments",
-      ],
-    });
+      "region",
+    ];
+    let order: Order;
+    try {
+      order = (await (orderService as any).retrieveWithTotals(input.id, {
+        relations: orderRelations,
+      })) as Order;
+    } catch (_) {
+      order = (await orderService.retrieve(input.id, {
+        relations: orderRelations,
+      })) as Order;
+    }
 
-    // Check if order is a parent order
-    const metadata = order.metadata || {};
+    // Check if order is a parent order (not a vendor childOrder and not created from a draft order)
+    const metadata = (order.metadata || {}) as Record<string, any>;
     const isParentOrder =
-      (!metadata || Object.keys(metadata).length === 0) &&
-      !order.draft_order_id;
+      metadata.type !== "childOrder" && !order.draft_order_id;
 
     if (!isParentOrder) {
       return new StepResponse(
-      `Order ${input.id} is not a parent order. Skipping split.`
+        `Order ${input.id} is not a parent order. Skipping split.`
       );
+    }
+
+    // Dispatch Customer Order Confirmation Email (idempotent, non-blocking on SMTP issues)
+    if (order.email && !metadata.customer_order_email_sent_at) {
+      try {
+        const itemsSubtotalMinor =
+          order.subtotal ??
+          (order.items || []).reduce(
+            (sum, it) => sum + Number(it.unit_price || 0) * Number(it.quantity || 1),
+            0
+          );
+        const shippingMinor =
+          order.shipping_total ??
+          (order.shipping_methods || []).reduce(
+            (sum, sm) => sum + Number(sm.price || 0),
+            0
+          );
+        const totalMinor =
+          order.total ??
+          itemsSubtotalMinor + shippingMinor + Number(order.tax_total || 0) - Number(order.discount_total || 0);
+        const customerName =
+          [order.customer?.first_name, order.customer?.last_name].filter(Boolean).join(" ").trim() ||
+          [order.shipping_address?.first_name, order.shipping_address?.last_name].filter(Boolean).join(" ").trim() ||
+          undefined;
+        const shippingMethodName =
+          (order.shipping_methods?.[0] as any)?.shipping_option?.name || undefined;
+
+        const emailRes = await emailService.sendOrderConfirmationEmail({
+          to: order.email,
+          customerName,
+          orderId: order.id,
+          displayId: order.display_id,
+          createdAt: order.created_at,
+          currencyCode: order.currency_code || "ngn",
+          items: (order.items || []).map((it) => ({
+            title: it.title,
+            description: it.description,
+            quantity: it.quantity,
+            unit_price: it.unit_price,
+            thumbnail: it.thumbnail,
+          })),
+          subtotalMinor: itemsSubtotalMinor,
+          shippingMinor,
+          taxMinor: Number(order.tax_total || 0),
+          discountMinor: Number(order.discount_total || 0),
+          totalMinor,
+          shippingMethodName,
+          shippingAddress: order.shipping_address,
+        });
+
+        if (emailRes.success) {
+          await manager.query(
+            `UPDATE "order" SET metadata = COALESCE(metadata, '{}'::jsonb) || $1::jsonb WHERE id = $2`,
+            [JSON.stringify({ customer_order_email_sent_at: new Date().toISOString() }), order.id]
+          ).catch(() => {});
+          logger.info(
+            `[OrderEmail] Customer confirmation sent to ${order.email} for order #${order.display_id} (${order.id})`
+          );
+        } else {
+          logger.warn(
+            `[OrderEmail] Failed sending customer confirmation to ${order.email} for order ${order.id}: ${emailRes.error}`
+          );
+        }
+      } catch (custEmailErr: any) {
+        logger.warn(
+          `[OrderEmail] Customer confirmation error for order ${order.id}: ${custEmailErr?.message || custEmailErr}`
+        );
+      }
     }
 
     // Check if parent order already has child orders
@@ -157,7 +302,7 @@ const splitOrder = createStep("splitOrder", async (input: WorkflowInput, context
 
     if (childOrdersExist) {
       return new StepResponse(
-      `Parent order ${input.id} already has child orders. Skipping split.`
+        `Parent order ${input.id} already has child orders. Skipping split.`
       );
     }
 
@@ -282,38 +427,86 @@ const splitOrder = createStep("splitOrder", async (input: WorkflowInput, context
 
       await orderService.capturePayment(new_order.id);
 
-      const user = await findUserByStoreId(store_id);
+      const storeUsers = await findUsersByStoreId(store_id);
+      const user = storeUsers[0] || null;
 
       const store = await getStore(store_id);
 
-      new_order = await orderService.retrieve(new_order.id, {
-        select: ["total"],
-        relations: ["cart"],
-      });
+      const childRelations = [
+        "items",
+        "shipping_methods",
+        "shipping_methods.shipping_option",
+        "shipping_address",
+        "cart",
+      ];
+      try {
+        new_order = (await (orderService as any).retrieveWithTotals(new_order.id, {
+          relations: childRelations,
+        })) as Order;
+      } catch (_) {
+        new_order = await orderService.retrieve(new_order.id, {
+          select: ["total", "display_id", "currency_code", "created_at"],
+          relations: childRelations,
+        });
+      }
+
+      // Compute vendor item subtotal (excludes platform shipping fees to avoid over-crediting vendors)
+      const childItemsSubtotalMinor = (new_order.items || []).reduce(
+        (sum, it) => sum + Number(it.unit_price || 0) * Number(it.quantity || 1),
+        0
+      );
+      const childShippingMinor = (new_order.shipping_methods || []).reduce(
+        (sum, sm) => sum + Number(sm.price || 0),
+        0
+      );
+      const orderCurrency = (new_order.currency_code || order.currency_code || "ngn").toLowerCase();
+      const itemsSubtotalMajor = childItemsSubtotalMinor / 100;
+      const shippingMajor = childShippingMinor / 100;
+
+      let creditedAmount: number | undefined = undefined;
+      let creditedCurrency: string | undefined = undefined;
 
       if (user && user.id && store) {
         try {
-          const currencyCode =
+          const preferredStoreCurrency = (
             store.default_currency_code ||
-            order.currency_code ||
-            "ngn";
+            orderCurrency ||
+            "ngn"
+          ).toLowerCase();
+
+          // Convert order currency -> vendor store currency via live exchange_rate table
+          const fx = await convertCurrencyViaDb(
+            manager,
+            itemsSubtotalMajor,
+            orderCurrency,
+            preferredStoreCurrency
+          );
 
           const walletAccount = await createWalletAccount(
             user.id,
-            currencyCode
+            fx.targetCurrency
           );
 
-          // Fix: Medusa uses smallest unit (e.g. cents/kobo), but Wallet expects main unit
-          const amountMajor = (new_order.total || 0) / 100;
-
-          if (walletAccount) {
+          if (walletAccount && fx.convertedAmount > 0) {
             await recordAndCreditTransaction(
               user.id,
               walletAccount,
-              amountMajor,
-              currencyCode,
-              { order_id: new_order.id }
+              fx.convertedAmount,
+              fx.targetCurrency,
+              {
+                order_id: new_order.id,
+                parent_order_id: order.id,
+                order_currency: orderCurrency,
+                items_subtotal_major: Number(itemsSubtotalMajor.toFixed(2)),
+                shipping_major: Number(shippingMajor.toFixed(2)),
+                fx_rate: fx.fxRate,
+                fx_converted: fx.converted,
+                credited_currency: fx.targetCurrency,
+                credited_amount: fx.convertedAmount,
+              }
             );
+            creditedAmount = fx.convertedAmount;
+            creditedCurrency = fx.targetCurrency;
           }
         } catch (walletErr) {
           logger.warn(
@@ -323,6 +516,78 @@ const splitOrder = createStep("splitOrder", async (input: WorkflowInput, context
       } else {
         logger.warn(
           `No linked user or store found for store_id ${store_id}; skipping wallet credit for child order ${new_order.id}`
+        );
+      }
+
+      // Dispatch Vendor New Order Alert Email to store owner/admins (non-blocking)
+      try {
+        const recipientEmails = new Set<string>();
+        for (const u of storeUsers) {
+          if (u?.email && String(u.email).includes("@")) {
+            recipientEmails.add(String(u.email).trim().toLowerCase());
+          }
+        }
+        const metaEmail = (store?.metadata as any)?.email || (store?.metadata as any)?.contact_email;
+        if (metaEmail && String(metaEmail).includes("@")) {
+          recipientEmails.add(String(metaEmail).trim().toLowerCase());
+        }
+
+        const customerName =
+          [order.customer?.first_name, order.customer?.last_name].filter(Boolean).join(" ").trim() ||
+          [order.shipping_address?.first_name, order.shipping_address?.last_name].filter(Boolean).join(" ").trim() ||
+          order.email;
+        const shippingMethodName =
+          (new_order.shipping_methods?.[0] as any)?.shipping_option?.name ||
+          (order.shipping_methods?.[0] as any)?.shipping_option?.name ||
+          undefined;
+
+        for (const vendorEmail of Array.from(recipientEmails)) {
+          const matchedUser = storeUsers.find(
+            (u) => String(u?.email || "").trim().toLowerCase() === vendorEmail
+          );
+          const vendorName =
+            [matchedUser?.first_name, matchedUser?.last_name].filter(Boolean).join(" ").trim() ||
+            store?.name ||
+            "Vendor";
+
+          const vendorEmailRes = await emailService.sendVendorNewOrderEmail({
+            to: vendorEmail,
+            vendorName,
+            storeName: store?.name || "Your Afriomarkets Store",
+            orderId: new_order.id,
+            displayId: new_order.display_id,
+            parentDisplayId: order.display_id,
+            createdAt: new_order.created_at || order.created_at,
+            orderCurrencyCode: orderCurrency,
+            items: (new_order.items || []).map((it) => ({
+              title: it.title,
+              description: it.description,
+              quantity: it.quantity,
+              unit_price: it.unit_price,
+              thumbnail: it.thumbnail,
+            })),
+            itemsSubtotalMinor: childItemsSubtotalMinor,
+            walletCreditAmount: creditedAmount,
+            walletCurrencyCode: creditedCurrency,
+            customerName,
+            customerEmail: order.email,
+            shippingMethodName,
+            shippingAddress: new_order.shipping_address || order.shipping_address,
+          });
+
+          if (vendorEmailRes.success) {
+            logger.info(
+              `[OrderEmail] Vendor alert sent to ${vendorEmail} for child order #${new_order.display_id} (${new_order.id})`
+            );
+          } else {
+            logger.warn(
+              `[OrderEmail] Failed sending vendor alert to ${vendorEmail} for child order ${new_order.id}: ${vendorEmailRes.error}`
+            );
+          }
+        }
+      } catch (vendorEmailErr: any) {
+        logger.warn(
+          `[OrderEmail] Vendor notification error for child order ${new_order.id}: ${vendorEmailErr?.message || vendorEmailErr}`
         );
       }
     }

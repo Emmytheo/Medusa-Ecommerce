@@ -6,37 +6,38 @@ import EmailService from "../../../services/email-service";
 import DeviceGatewayService from "../../../services/device-gateway-service";
 
 export default function attachNotificationRoutes(router: Router) {
-  const getAwsSnsService = (container: MedusaContainer): AwsSnsService => {
-    try {
-      return container.resolve("awsSnsService");
-    } catch (_) {
-      return new AwsSnsService(container);
+  const resolveOrInstantiate = <T>(
+    container: MedusaContainer,
+    keys: string[],
+    Ctor: new (c: any) => T
+  ): T => {
+    for (const key of keys) {
+      try {
+        if (typeof (container as any).hasRegistration === "function" && (container as any).hasRegistration(key)) {
+          return container.resolve(key);
+        }
+        const resolved = container.resolve(key);
+        if (resolved) return resolved;
+      } catch (_) {}
     }
+    return new Ctor((container as any).cradle || container);
   };
 
-  const getTermiiService = (container: MedusaContainer): TermiiService => {
-    try {
-      return container.resolve("termiiService");
-    } catch (_) {
-      return new TermiiService(container);
-    }
-  };
+  const getAwsSnsService = (container: MedusaContainer): AwsSnsService =>
+    resolveOrInstantiate(container, ["awsSnsService", "awsSnsServiceService"], AwsSnsService);
 
-  const getEmailService = (container: MedusaContainer): EmailService => {
-    try {
-      return container.resolve("emailService");
-    } catch (_) {
-      return new EmailService(container);
-    }
-  };
+  const getTermiiService = (container: MedusaContainer): TermiiService =>
+    resolveOrInstantiate(container, ["termiiService", "termiiServiceService"], TermiiService);
 
-  const getDeviceGatewayService = (container: MedusaContainer): DeviceGatewayService => {
-    try {
-      return container.resolve("deviceGatewayService");
-    } catch (_) {
-      return new DeviceGatewayService(container);
-    }
-  };
+  const getEmailService = (container: MedusaContainer): EmailService =>
+    resolveOrInstantiate(container, ["emailService", "emailServiceService"], EmailService);
+
+  const getDeviceGatewayService = (container: MedusaContainer): DeviceGatewayService =>
+    resolveOrInstantiate(
+      container,
+      ["deviceGatewayService", "deviceGatewayServiceService"],
+      DeviceGatewayService
+    );
 
   const handleOtpRequest = async (req: MedusaRequest, res: MedusaResponse) => {
     const container: MedusaContainer = req.scope;

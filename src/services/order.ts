@@ -96,6 +96,49 @@ class OrderService extends MedusaOrderService {
     return order;
   }
 
+  private async scopeCustomerNonChildOrderIds(
+    selector: Selector<Order>
+  ): Promise<boolean> {
+    const customerId = (selector as any)?.customer_id;
+    const user = this.getLoggedInUser();
+    if (!customerId || user || selector["store_id"]) {
+      return true;
+    }
+
+    try {
+      const rows = await this.activeManager_.query(
+        `SELECT id FROM "order" WHERE customer_id = $1 AND COALESCE(metadata->>'type', '') != 'childOrder'`,
+        [customerId]
+      );
+      const allowedIds: string[] = (rows || []).map((r: any) => r.id).filter(Boolean);
+      if (allowedIds.length === 0) {
+        return false;
+      }
+
+      if (selector["id"]) {
+        const requestedIds = Array.isArray(selector["id"])
+          ? selector["id"]
+          : typeof selector["id"] === "string"
+          ? [selector["id"]]
+          : null;
+        if (requestedIds) {
+          const allowedSet = new Set(allowedIds);
+          const intersected = requestedIds.filter((id) => allowedSet.has(id));
+          if (intersected.length === 0) {
+            return false;
+          }
+          selector["id"] = intersected.length === 1 ? intersected[0] : intersected;
+        }
+      } else {
+        selector["id"] = allowedIds;
+      }
+    } catch (_) {
+      // Fallback safely if direct query fails
+    }
+
+    return true;
+  }
+
   async list(
     selector: Selector<Order>,
     config?: FindConfig<Order>
@@ -110,13 +153,24 @@ class OrderService extends MedusaOrderService {
       if (userRole !== "admin") {
         selector["store_id"] = user.store_id;
       }
+    } else if (selector["customer_id"]) {
+      const hasOrders = await this.scopeCustomerNonChildOrderIds(selector);
+      if (!hasOrders) {
+        return [];
+      }
     }
 
     config.select = config.select ?? [];
-    config.select.push("store_id");
+    if (!config.select.includes("store_id" as any)) {
+      config.select.push("store_id" as any);
+    }
 
     config.relations = config.relations ?? [];
-    config.relations.push("children", "parent", "store");
+    for (const rel of ["children", "parent", "store"]) {
+      if (!config.relations.includes(rel)) {
+        config.relations.push(rel);
+      }
+    }
 
     return await super.list(selector, config);
   }
@@ -135,13 +189,24 @@ class OrderService extends MedusaOrderService {
       if (userRole !== "admin") {
         selector["store_id"] = user.store_id;
       }
+    } else if (selector["customer_id"]) {
+      const hasOrders = await this.scopeCustomerNonChildOrderIds(selector);
+      if (!hasOrders) {
+        return [[], 0];
+      }
     }
 
     config.select = config.select ?? [];
-    config.select.push("store_id");
+    if (!config.select.includes("store_id" as any)) {
+      config.select.push("store_id" as any);
+    }
 
     config.relations = config.relations ?? [];
-    config.relations.push("children", "parent", "store");
+    for (const rel of ["children", "parent", "store"]) {
+      if (!config.relations.includes(rel)) {
+        config.relations.push(rel);
+      }
+    }
 
     return await super.listAndCount(selector, config);
   }

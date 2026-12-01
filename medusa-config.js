@@ -1,4 +1,5 @@
 const dotenv = require("dotenv");
+const fs = require("fs");
 const path = require("path");
 
 let ENV_FILE_NAME = "";
@@ -19,7 +20,11 @@ switch (process.env.NODE_ENV) {
 }
 
 try {
-  dotenv.config({ path: process.cwd() + "/" + ENV_FILE_NAME });
+  const candidateEnvPath = path.join(process.cwd(), ENV_FILE_NAME);
+  const fallbackEnvPath = path.join(process.cwd(), ".env");
+  dotenv.config({
+    path: fs.existsSync(candidateEnvPath) ? candidateEnvPath : fallbackEnvPath,
+  });
 } catch (e) {}
 
 // CORS when consuming Medusa from admin
@@ -98,13 +103,21 @@ const modules = {
 
 const projectConfig = {
   jwtSecret: process.env.JWT_SECRET,
+  jwt_secret: process.env.JWT_SECRET,
   cookieSecret: process.env.COOKIE_SECRET,
+  cookie_secret: process.env.COOKIE_SECRET,
   store_cors: STORE_CORS,
   database_url: DATABASE_URL,
   admin_cors: ADMIN_CORS,
-  port: PORT 
-  // Uncomment the following lines to enable REDIS
-  // redis_url: REDIS_URL
+  port: PORT,
+  session_options: {
+    secret: process.env.COOKIE_SECRET || "afriomarkets-session-secret",
+    ttl: 7 * 24 * 60 * 60 * 1000, // 7 days
+    rolling: true,
+    resave: false,
+    saveUninitialized: false,
+  },
+  // External Redis Labs URL is currently retired; enable redis_url only if a live Redis server is configured
 };
 
 const featureFlags = {
