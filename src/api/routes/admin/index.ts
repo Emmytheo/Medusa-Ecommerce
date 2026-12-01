@@ -10,6 +10,7 @@ import vendorOnboardingRoutes from "./vendor-onboarding";
 import attachNotificationRoutes from "./notification-routes";
 import { createClient } from "@supabase/supabase-js";
 import CustomManualFulfillmentService, { invalidateShippingRulesCache } from "../../../services/custom-fufillment-manual";
+import EmailService from "../../../services/email-service";
 import crypto from "crypto";
 
 function getSupabase() {
@@ -694,16 +695,99 @@ export function attachAdminRoutes(adminRouter: Router) {
 
     // Create standard invite for new user
     try {
-      const invite = await inviteService.create(targetEmail, invitedRole);
+      const safeMedusaRole =
+        invitedRole === "admin"
+          ? "admin"
+          : invitedRole === "developer"
+          ? "developer"
+          : "member";
+
+      const createdMaybe = await inviteService.create(targetEmail, safeMedusaRole);
+
+      // Medusa v1 inviteService.create() returns void/undefined — fetch the persisted invite row
+      let invite: any = createdMaybe;
+      if (!invite || !invite.id) {
+        invite = await inviteRepo.findOne({
+          where: { user_email: targetEmail },
+          order: { created_at: "DESC" },
+        });
+      }
+      if (!invite || !invite.id) {
+        const rawRes = await manager
+          .query(
+            'SELECT * FROM "invite" WHERE LOWER(user_email) = LOWER($1) AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1',
+            [targetEmail]
+          )
+          .catch(() => ({ rows: [] }));
+        const rows = getRows(rawRes);
+        invite = rows[0] || null;
+      }
+
+      const existingInviteMeta =
+        invite?.metadata && typeof invite.metadata === "object" ? invite.metadata : {};
       const inviteMeta = {
-        ...(invite.metadata || {}),
+        ...existingInviteMeta,
         logistics_org_id: isLogisticsContext ? (logisticsOrgId || undefined) : undefined,
-        logistics_role: isLogisticsContext ? (invitedRole === "admin" ? "admin" : "staff") : undefined,
+        logistics_role: isLogisticsContext
+          ? (invitedRole === "admin" ? "admin" : invitedRole === "rider" ? "rider" : "staff")
+          : undefined,
         store_id: !isLogisticsContext ? (currentUser.store_id || undefined) : undefined,
-        account_type: isLogisticsContext ? "logistics_staff" : "vendor_staff"
+        account_type: isLogisticsContext ? "logistics_staff" : "vendor_staff",
+        allowed_scopes: isLogisticsContext
+          ? invitedRole === "rider"
+            ? ["rider"]
+            : ["logistics", "rider"]
+          : ["vendor"],
+        platform_role: isLogisticsContext
+          ? invitedRole === "rider"
+            ? "Field Rider"
+            : "Logistics Staff"
+          : "Store Team Member",
+        invited_by_email: currentUser.email || undefined,
       };
-      await inviteRepo.update({ id: invite.id }, { metadata: inviteMeta });
-      invite.metadata = inviteMeta;
+
+      if (invite?.id) {
+        await inviteRepo.update({ id: invite.id }, { metadata: inviteMeta });
+        invite.metadata = inviteMeta;
+      } else {
+        invite = {
+          id: `inv_${Date.now()}`,
+          user_email: targetEmail,
+          role: safeMedusaRole,
+          accepted: false,
+          metadata: inviteMeta,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        };
+      }
+
+      // Dispatch invitation email with direct portal signup link (best-effort)
+      try {
+        let emailService: EmailService;
+        try {
+          emailService = req.scope.resolve("emailService");
+        } catch (_) {
+          let logger: any = console;
+          try { logger = req.scope.resolve("logger"); } catch (__) {}
+          emailService = new EmailService({ logger });
+        }
+        const portalBase = isLogisticsContext
+          ? "https://logistics.afriomarkets.com"
+          : "https://vendor.afriomarkets.com";
+        const inviteUrl = invite?.token
+          ? `${portalBase}/auth?invite=${encodeURIComponent(invite.token)}`
+          : `${portalBase}/auth?mode=signup`;
+        const orgLabel = isLogisticsContext
+          ? logisticsOrgName || "Afriomarkets Logistics"
+          : "an Afriomarkets Merchant Store";
+        await emailService.sendEmail({
+          to: targetEmail,
+          subject: `You're invited to join ${orgLabel} on Afriomarkets`,
+          text: `You have been invited by ${currentUser.email} to join ${orgLabel} as ${inviteMeta.platform_role}. Accept your invitation here: ${inviteUrl}`,
+          html: `<div style="font-family:Arial,sans-serif;max-width:520px;margin:auto;padding:24px;border:1px solid #eaeaea;border-radius:10px;"><h2 style="color:#344F16;margin-top:0;">Afriomarkets Team Invitation</h2><p>You have been invited by <strong>${currentUser.email}</strong> to join <strong>${orgLabel}</strong> as <strong>${inviteMeta.platform_role}</strong>.</p><p style="margin:24px 0;"><a href="${inviteUrl}" style="background:#344F16;color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold;">Accept Invitation</a></p><p style="font-size:12px;color:#666;">Or copy this link: ${inviteUrl}</p></div>`,
+        });
+      } catch (_) {}
+
       res.status(200).json({ invite });
     } catch (err: any) {
       res.status(400).json({

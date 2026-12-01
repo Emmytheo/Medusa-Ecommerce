@@ -68,7 +68,7 @@ export default function vendorWalletRoutes(adminRouter: Router) {
       return null;
     }
 
-    if (!user || !user.store_id || !user.id) {
+    if (!user || !user.store_id || !user.id || !user.email || !user.store) {
       try {
         user = await userService.retrieve(userId, { relations: ["store", "wallet"] });
       } catch (err: any) {
@@ -140,18 +140,37 @@ export default function vendorWalletRoutes(adminRouter: Router) {
 
     const { purpose, phone_or_email } = req.body; // "bank_account_update" | "payout_request"
     const validPurpose = purpose || "general";
-    const userEmail = auth.user.email;
-    const userPhone = (auth.user as any).metadata?.phone || (auth.user as any).phone;
-    const recipient = phone_or_email || userPhone || userEmail || "vendor";
+    const userEmail = (auth.user.email || "").trim().toLowerCase() || undefined;
+    const rawPhone =
+      (auth.user as any).metadata?.phone ||
+      (auth.user as any).phone ||
+      (auth.user as any).store?.metadata?.phone ||
+      "";
+    const userPhone = typeof rawPhone === "string" ? rawPhone.trim() : "";
+    const recipient = (phone_or_email || userPhone || userEmail || "").toString().trim();
+
+    if (!recipient) {
+      res.status(400).json({
+        success: false,
+        message: "No email or phone number found on your merchant profile to send a verification code.",
+      });
+      return;
+    }
 
     try {
       const result = await otpService.sendOtp(auth.user.id, recipient, validPurpose, userEmail);
-      const deliveryMsg = userEmail && recipient !== userEmail
-        ? `Verification code dispatched to ${recipient} and email ${userEmail}`
-        : `Verification code dispatched to ${recipient}`;
+      const channels: string[] = [];
+      if (userPhone && recipient !== userEmail) channels.push(`SMS (${recipient})`);
+      if (userEmail) channels.push(`email (${userEmail})`);
+      const deliveryMsg =
+        channels.length > 0
+          ? `6-digit verification code sent via ${channels.join(" & ")}`
+          : `6-digit verification code sent to ${recipient}`;
       res.status(200).json({
         ...result,
         email: userEmail,
+        phone: userPhone || undefined,
+        recipient,
         message: deliveryMsg,
       });
     } catch (error: any) {
