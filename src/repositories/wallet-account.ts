@@ -16,9 +16,13 @@ export const WalletAccountRepository = dataSource
       const wallet = await WalletRepository.getWallet(userId);
       if (!wallet) throw new Error("Wallet not found");
 
-      return this.findOne({
-        where: { currency, wallet_id: wallet.id },
-      });
+      const normalizedCurrency = (currency || "ngn").toLowerCase();
+      return (
+        (await this.createQueryBuilder("wa")
+          .where("wa.wallet_id = :walletId", { walletId: wallet.id })
+          .andWhere("LOWER(wa.currency) = :currency", { currency: normalizedCurrency })
+          .getOne()) || undefined
+      );
     },
 
     async createAccount(
@@ -26,34 +30,43 @@ export const WalletAccountRepository = dataSource
       currency: string
     ): Promise<WalletAccount> {
       const wallet = await WalletRepository.createWallet(userId);
+      const normalizedCurrency = (currency || "ngn").toLowerCase();
 
-      const account = await this.findOne({ where: { wallet_id: wallet.id } });
+      const account = await this.createQueryBuilder("wa")
+        .where("wa.wallet_id = :walletId", { walletId: wallet.id })
+        .andWhere("LOWER(wa.currency) = :currency", { currency: normalizedCurrency })
+        .getOne();
+
       if (!account) {
         const new_account = this.create({
           wallet_id: wallet.id,
-          currency,
+          currency: normalizedCurrency,
           account_numbers: [await generateUniqueAccountNumberWithRetry(this)],
           balance: 0,
         });
         const wlt_ac = await this.save(new_account);
-        if (!Object.keys(wallet.total_balance).includes(wlt_ac.currency)) {
-          let new_tot_bal = wallet.total_balance;
-          new_tot_bal[wlt_ac.currency] = wlt_ac.balance;
-          await WalletRepository.save({
-            ...wallet,
-            total_balance: { ...new_tot_bal },
+        const currentTotals =
+          wallet.total_balance && typeof wallet.total_balance === "object"
+            ? { ...wallet.total_balance }
+            : {};
+        if (currentTotals[normalizedCurrency] === undefined) {
+          currentTotals[normalizedCurrency] = Number(wlt_ac.balance || 0);
+          await WalletRepository.update(wallet.id, {
+            total_balance: currentTotals,
           });
         }
 
         if (wlt_ac && wlt_ac.id) return wlt_ac;
-        // return this.findOne({ where: { wallet_id: wallet.id, ...wlt_ac } });
       } else {
-        if (!Object.keys(wallet.total_balance).includes(account.currency)) {
-          let new_tot_bal = wallet.total_balance;
-          new_tot_bal[account.currency] = account.balance;
-          await WalletRepository.save({
-            ...wallet,
-            total_balance: { ...new_tot_bal },
+        const currentTotals =
+          wallet.total_balance && typeof wallet.total_balance === "object"
+            ? { ...wallet.total_balance }
+            : {};
+        const accKey = (account.currency || normalizedCurrency).toLowerCase();
+        if (currentTotals[accKey] === undefined) {
+          currentTotals[accKey] = Number(account.balance || 0);
+          await WalletRepository.update(wallet.id, {
+            total_balance: currentTotals,
           });
         }
         return account;
@@ -66,9 +79,10 @@ export const WalletAccountRepository = dataSource
     ): Promise<void> {
       const account = await this.findOne({ where: { id: accountId } });
       if (!account) throw new Error("Account not found");
-      account.balance =
-        parseFloat(account.balance) + parseFloat(amount.toFixed(2));
-      this.save(account);
+      account.balance = Number(
+        (parseFloat(String(account.balance || 0)) + parseFloat(amount.toFixed(2))).toFixed(2)
+      );
+      await this.save(account);
     },
   });
 
