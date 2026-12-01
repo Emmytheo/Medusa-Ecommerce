@@ -55,7 +55,11 @@ function resolveEmailService(container: MedusaContainer): EmailService {
       if (svc) return svc;
     } catch (_) {}
   }
-  return new EmailService((container as any).cradle || container);
+  const deps =
+    container && typeof (container as any).resolve === "function" && (container as any).cradle
+      ? (container as any).cradle
+      : container;
+  return new EmailService(deps);
 }
 
 async function convertCurrencyViaDb(

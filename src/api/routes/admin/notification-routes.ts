@@ -20,7 +20,11 @@ export default function attachNotificationRoutes(router: Router) {
         if (resolved) return resolved;
       } catch (_) {}
     }
-    return new Ctor((container as any).cradle || container);
+    const deps =
+      container && typeof (container as any).resolve === "function" && (container as any).cradle
+        ? (container as any).cradle
+        : container;
+    return new Ctor(deps);
   };
 
   const getAwsSnsService = (container: MedusaContainer): AwsSnsService =>
@@ -293,16 +297,15 @@ export default function attachNotificationRoutes(router: Router) {
    * Drop-in replacement for AWS-SNS-OTP-API /email endpoint.
    */
   router.post("/email", async (req: MedusaRequest, res: MedusaResponse) => {
-    const container: MedusaContainer = req.scope;
-    const emailService = getEmailService(container);
-
-    const { to, subject, text, html } = req.body;
+    const { to, subject, text, html } = req.body || {};
     if (!to || !subject) {
       res.status(400).json({ message: "Missing 'to' or 'subject' in request body." });
       return;
     }
 
     try {
+      const container: MedusaContainer = req.scope;
+      const emailService = getEmailService(container);
       const result = await emailService.sendEmail({ to, subject, text, html });
       if (result.success) {
         res.status(200).send("Email sent: " + result.messageId);
@@ -319,16 +322,15 @@ export default function attachNotificationRoutes(router: Router) {
    * Drop-in replacement for AWS-SNS-OTP-API /send-email endpoint.
    */
   router.post("/send-email", async (req: MedusaRequest, res: MedusaResponse) => {
-    const container: MedusaContainer = req.scope;
-    const emailService = getEmailService(container);
-
-    const { type, data } = req.body;
+    const { type, data } = req.body || {};
     if (!type || !data) {
       res.status(400).json({ message: "Missing 'type' or 'data' in request body." });
       return;
     }
 
     try {
+      const container: MedusaContainer = req.scope;
+      const emailService = getEmailService(container);
       const result = await emailService.sendTemplatedEmail(type, data);
       res.status(200).json({ message: `Email sent successfully`, details: result });
     } catch (err: any) {

@@ -118,9 +118,20 @@ export class EmailService extends TransactionBaseService {
   protected transporter_: Transporter | null = null;
 
   constructor(container: any) {
-    const resolvedContainer = container?.cradle || container || {};
-    super(resolvedContainer);
-    this.logger_ = resolvedContainer.logger || console;
+    let deps: any = {};
+    if (container && typeof container.resolve === "function" && container.cradle) {
+      deps = container.cradle;
+    } else if (container) {
+      deps = container;
+    }
+    super(deps);
+    let resolvedLogger: Logger | Console = console;
+    try {
+      if (deps && deps.logger) {
+        resolvedLogger = deps.logger;
+      }
+    } catch (_) {}
+    this.logger_ = resolvedLogger;
     this.initTransporter();
   }
 
