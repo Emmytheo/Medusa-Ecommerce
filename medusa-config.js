@@ -101,6 +101,11 @@ const modules = {
   // },
 };
 
+const LIVE_REDIS_URL =
+  process.env.REDIS_URL && !process.env.REDIS_URL.includes("redislabs.com")
+    ? process.env.REDIS_URL
+    : undefined;
+
 const projectConfig = {
   jwtSecret: process.env.JWT_SECRET,
   jwt_secret: process.env.JWT_SECRET,
@@ -110,6 +115,7 @@ const projectConfig = {
   database_url: DATABASE_URL,
   admin_cors: ADMIN_CORS,
   port: PORT,
+  ...(LIVE_REDIS_URL ? { redis_url: LIVE_REDIS_URL } : {}),
   session_options: {
     secret: process.env.COOKIE_SECRET || "afriomarkets-session-secret",
     ttl: 7 * 24 * 60 * 60 * 1000, // 7 days
@@ -117,7 +123,6 @@ const projectConfig = {
     resave: false,
     saveUninitialized: false,
   },
-  // External Redis Labs URL is currently retired; enable redis_url only if a live Redis server is configured
 };
 
 const featureFlags = {
