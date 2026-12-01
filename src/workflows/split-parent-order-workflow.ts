@@ -476,45 +476,38 @@ const splitOrder = createStep("splitOrder", async (input: WorkflowInput, context
 
       if (user && user.id && store) {
         try {
-          const preferredStoreCurrency = (
-            store.default_currency_code ||
+          // Multi-currency wallet: credit the vendor's wallet account in the exact currency the order was paid in
+          const creditCurrency = (
             orderCurrency ||
+            store.default_currency_code ||
             "ngn"
           ).toLowerCase();
-
-          // Convert order currency -> vendor store currency via live exchange_rate table
-          const fx = await convertCurrencyViaDb(
-            manager,
-            itemsSubtotalMajor,
-            orderCurrency,
-            preferredStoreCurrency
-          );
+          const creditAmount = Number(itemsSubtotalMajor.toFixed(2));
 
           const walletAccount = await createWalletAccount(
             user.id,
-            fx.targetCurrency
+            creditCurrency
           );
 
-          if (walletAccount && fx.convertedAmount > 0) {
+          if (walletAccount && creditAmount > 0) {
             await recordAndCreditTransaction(
               user.id,
               walletAccount,
-              fx.convertedAmount,
-              fx.targetCurrency,
+              creditAmount,
+              creditCurrency,
               {
                 order_id: new_order.id,
                 parent_order_id: order.id,
+                currency: creditCurrency,
+                credited_currency: creditCurrency,
+                credited_amount: creditAmount,
                 order_currency: orderCurrency,
-                items_subtotal_major: Number(itemsSubtotalMajor.toFixed(2)),
+                items_subtotal_major: creditAmount,
                 shipping_major: Number(shippingMajor.toFixed(2)),
-                fx_rate: fx.fxRate,
-                fx_converted: fx.converted,
-                credited_currency: fx.targetCurrency,
-                credited_amount: fx.convertedAmount,
               }
             );
-            creditedAmount = fx.convertedAmount;
-            creditedCurrency = fx.targetCurrency;
+            creditedAmount = creditAmount;
+            creditedCurrency = creditCurrency;
           }
         } catch (walletErr) {
           logger.warn(
