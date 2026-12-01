@@ -31,6 +31,9 @@ export class WalletAccountTransaction extends BaseEntity {
   @Column({ type: "decimal", precision: 15, scale: 2 })
   amount: number;
 
+  @Column({ type: "varchar", length: 10, nullable: true })
+  currency: string;
+
   @Column({ type: "varchar", length: 10 })
   type: "credit" | "debit";
 

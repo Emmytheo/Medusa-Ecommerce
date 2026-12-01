@@ -22,13 +22,15 @@ export const WalletAccountTransactionRepository = dataSource
       metadata?: Record<string, unknown>
       // manager: EntityManager
     ): Promise<WalletAccountTransaction> {
+      const normalizedCurrency = (currency || "ngn").toLowerCase();
 
       const transaction = this.create({
         wallet_account_id: walletAccountId,
         amount,
+        currency: normalizedCurrency,
         type,
         status: "pending",
-        metadata: { currency, ...metadata }, // Store currency in metadata for reference
+        metadata: { currency: normalizedCurrency, ...metadata },
       });
 
       return this.save(transaction);
