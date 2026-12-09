@@ -12,7 +12,13 @@ import {
 
 function getRows(res: any): any[] {
   if (!res) return [];
-  if (Array.isArray(res)) return res;
+  if (Array.isArray(res)) {
+    // TypeORM Postgres returns [rows[], affectedCount] for UPDATE/DELETE ... RETURNING *
+    if (res.length === 2 && Array.isArray(res[0]) && typeof res[1] === "number") {
+      return res[0];
+    }
+    return res;
+  }
   if (Array.isArray(res.rows)) return res.rows;
   return [];
 }
