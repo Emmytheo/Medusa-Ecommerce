@@ -8,6 +8,8 @@ import { authenticateAdminOrSupabase, registerLoggedInUser } from "./middlewares
 import { attachStoreRoutes } from "./routes/store";
 import { attachAdminRoutes } from "./routes/admin";
 import CustomManualFulfillmentService from "../services/custom-fufillment-manual";
+import { mediaPipelineService } from "../services/media/media-pipeline-service";
+import { VideoProviderId } from "../services/media/types";
 
 export default (rootDirectory: string): Router | Router[] => {
   // Ensure Medusa's store & admin product endpoints always return store_id for authentic stall attribution
@@ -1147,6 +1149,26 @@ export default (rootDirectory: string): Router | Router[] => {
   router.delete("/admin/auth/session", handleLogout);
   adminRouter.delete("/auth/session", handleLogout);
   adminRouter.delete("/session", handleLogout);
+
+  // Provider-agnostic video transcoding webhooks (Cloudflare Stream / Mux)
+  router.post("/webhooks/media/:provider", bodyParser.json(), async (req: any, res: any) => {
+    try {
+      const provider = String(req.params.provider || "").trim().toLowerCase() as VideoProviderId;
+      const manager = req.scope?.resolve ? req.scope.resolve("manager") : null;
+      if (!manager) {
+        return res.status(503).json({ received: false, message: "Database manager unavailable" });
+      }
+      const result = await mediaPipelineService.handleProviderWebhook(
+        manager,
+        provider,
+        req.headers,
+        req.body
+      );
+      return res.status(200).json({ received: true, ...result });
+    } catch (err: any) {
+      return res.status(400).json({ received: false, message: err?.message || "Webhook error" });
+    }
+  });
 
   // Attach these routers to the root routes
   router.use("/store", storeRouter);

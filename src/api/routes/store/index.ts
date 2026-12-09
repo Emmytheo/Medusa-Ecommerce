@@ -1,5 +1,6 @@
 import { Router } from "express";
 import customRouteHandler from "./custom-route-handler";
+import attachStoreMediaRoutes from "./media";
 import { wrapHandler } from "@medusajs/utils";
 
 // Initialize a custom router
@@ -11,4 +12,7 @@ export function attachStoreRoutes(storeRouter: Router) {
 
   // Define a GET endpoint on the root route of our custom path
   router.get("/", wrapHandler(customRouteHandler));
+
+  // Platform-wide multi-provider video/media read endpoint
+  attachStoreMediaRoutes(storeRouter);
 }

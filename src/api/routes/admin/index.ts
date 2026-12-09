@@ -8,6 +8,7 @@ import { POST as validateWalletPost } from "../../admin/validate-wallet/route";
 import vendorWalletRoutes from "./vendor-wallet";
 import vendorOnboardingRoutes from "./vendor-onboarding";
 import attachNotificationRoutes from "./notification-routes";
+import attachAdminMediaRoutes from "./media";
 import { createClient } from "@supabase/supabase-js";
 import CustomManualFulfillmentService, { invalidateShippingRulesCache } from "../../../services/custom-fufillment-manual";
 import EmailService from "../../../services/email-service";
@@ -1058,4 +1059,5 @@ export function attachAdminRoutes(adminRouter: Router) {
   vendorOnboardingRoutes(adminRouter);
   vendorWalletRoutes(adminRouter);
   attachNotificationRoutes(adminRouter);
+  attachAdminMediaRoutes(adminRouter);
 }
