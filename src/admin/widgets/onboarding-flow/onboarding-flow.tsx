@@ -197,7 +197,7 @@ const OnboardingFlow = (props: OnboardingWidgetProps) => {
             },
             {
               id: "setup_finished",
-              title: "Setup Finished: Start developing with Medusa",
+              title: "Setup Finished: Ready on Afriomarkets",
               component: OrderDetailDefault,
             },
           ]
@@ -341,9 +341,9 @@ const OnboardingFlow = (props: OnboardingWidgetProps) => {
   const getStartedText = () => {
     switch(process.env.MEDUSA_ADMIN_ONBOARDING_TYPE) {
       case "nextjs":
-        return "Learn the basics of Medusa by creating your first order using the Next.js storefront."
+        return "Get started on Afriomarkets by creating your first storefront order."
       default:
-        return "Learn the basics of Medusa by creating your first order."
+        return "Get started on Afriomarkets by creating your first order."
     }
   }
 
@@ -426,18 +426,7 @@ const OnboardingFlow = (props: OnboardingWidgetProps) => {
                     Thank you for completing the setup guide!
                   </Heading>
                   <Text>
-                    This whole experience was built using our new{" "}
-                    <strong>widgets</strong> feature.
-                    <br /> You can find out more details and build your own by
-                    following{" "}
-                    <a
-                      href="https://docs.medusajs.com/admin/onboarding?ref=onboarding"
-                      target="_blank"
-                      className="text-blue-500 font-semibold"
-                    >
-                      our guide
-                    </a>
-                    .
+                    Your Afriomarkets store workspace is ready.
                   </Text>
                 </div>
                 <div className="ml-auto flex items-start gap-2">

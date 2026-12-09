@@ -829,7 +829,7 @@ export default (rootDirectory: string): Router | Router[] => {
 
   // ── Health Probes & Dynamic Store Shipping Estimate ───────────────────────
   router.get("/store/ping", cors(storeCorsOptions), (_req, res) => {
-    res.status(200).json({ status: "ok", service: "afriomarkets-medusa", timestamp: new Date().toISOString() });
+    res.status(200).json({ status: "ok", service: "afriomarkets-commerce", timestamp: new Date().toISOString() });
   });
 
   router.get("/admin/ping", cors(adminCorsOptions), (_req, res) => {

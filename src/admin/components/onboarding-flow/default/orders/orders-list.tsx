@@ -20,7 +20,7 @@ const OrdersListDefault = ({ onNext, isComplete, data }: StepContentProps) => {
     const variant = product.variants[0] ?? null;
     try {
       const { draft_order } = await createDraftOrder({
-        email: "customer@medusajs.com",
+        email: "customer@afriomarkets.com",
         items: [
           variant
             ? {

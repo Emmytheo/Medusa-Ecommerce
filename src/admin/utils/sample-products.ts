@@ -17,20 +17,20 @@ export default function getSampleProducts ({
 }: SampleProductsOptions): AdminPostProductsReq[] {
   return [
     {
-      title: "Medusa T-Shirt",
+      title: "Afriomarkets Classic Tee",
       status: ProductStatus.PUBLISHED,
       collection_id,
       discountable: true,
       subtitle: null,
       description: "Reimagine the feeling of a classic T-shirt. With our cotton T-shirts, everyday essentials no longer have to be ordinary.",
-      handle: "medusa-t-shirt",
+      handle: "afriomarkets-classic-tee",
       is_giftcard: false,
       weight: 400,
       images: [
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/tee-black-front.png",
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/tee-black-back.png",
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/tee-white-front.png",
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/tee-white-back.png"
+        "https://www.afriomarkets.com/logo.png",
+        "https://www.afriomarkets.com/logo.png",
+        "https://www.afriomarkets.com/logo.png",
+        "https://www.afriomarkets.com/logo.png"
       ],
       options: [
         {
@@ -196,7 +196,7 @@ export default function getSampleProducts ({
       ]
     },
     {
-      title: "Medusa Sweatshirt",
+      title: "Afriomarkets Classic Sweatshirt",
       status: ProductStatus.PUBLISHED,
       discountable: true,
       collection_id,
@@ -206,8 +206,8 @@ export default function getSampleProducts ({
       is_giftcard: false,
       weight: 400,
       images: [
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/sweatshirt-vintage-front.png",
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/sweatshirt-vintage-back.png"
+        "https://www.afriomarkets.com/logo.png",
+        "https://www.afriomarkets.com/logo.png"
       ],
       options: [
         {
@@ -282,7 +282,7 @@ export default function getSampleProducts ({
       ]
     },
     {
-      title: "Medusa Sweatpants",
+      title: "Afriomarkets Cotton Joggers",
       status: ProductStatus.PUBLISHED,
       discountable: true,
       collection_id,
@@ -292,8 +292,8 @@ export default function getSampleProducts ({
       is_giftcard: false,
       weight: 400,
       images: [
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/sweatpants-gray-front.png",
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/sweatpants-gray-back.png"
+        "https://www.afriomarkets.com/logo.png",
+        "https://www.afriomarkets.com/logo.png"
       ],
       options: [
         {
@@ -368,7 +368,7 @@ export default function getSampleProducts ({
       ]
     },
     {
-      title: "Medusa Shorts",
+      title: "Afriomarkets Classic Shorts",
       status: ProductStatus.PUBLISHED,
       discountable: true,
       collection_id,
@@ -378,8 +378,8 @@ export default function getSampleProducts ({
       is_giftcard: false,
       weight: 400,
       images: [
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/shorts-vintage-front.png",
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/shorts-vintage-back.png"
+        "https://www.afriomarkets.com/logo.png",
+        "https://www.afriomarkets.com/logo.png"
       ],
       options: [
         {
@@ -454,7 +454,7 @@ export default function getSampleProducts ({
       ]
     },
     {
-      title: "Medusa Hoodie",
+      title: "Afriomarkets Essential Hoodie",
       status: ProductStatus.PUBLISHED,
       discountable: true,
       collection_id,
@@ -464,8 +464,8 @@ export default function getSampleProducts ({
       is_giftcard: false,
       weight: 400,
       images: [
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/black_hoodie_front.png",
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/black_hoodie_back.png"
+        "https://www.afriomarkets.com/logo.png",
+        "https://www.afriomarkets.com/logo.png"
       ],
       options: [
         {
@@ -540,7 +540,7 @@ export default function getSampleProducts ({
       ]
     },
     {
-      title: "Medusa Longsleeve",
+      title: "Afriomarkets Longsleeve Tee",
       status: ProductStatus.PUBLISHED,
       discountable: true,
       collection_id,
@@ -550,8 +550,8 @@ export default function getSampleProducts ({
       is_giftcard: false,
       weight: 400,
       images: [
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/ls-black-front.png",
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/ls-black-back.png"
+        "https://www.afriomarkets.com/logo.png",
+        "https://www.afriomarkets.com/logo.png"
       ],
       options: [
         {
@@ -626,7 +626,7 @@ export default function getSampleProducts ({
       ]
     },
     {
-      title: "Medusa Coffee Mug",
+      title: "Afriomarkets Artisanal Mug",
       status: ProductStatus.PUBLISHED,
       discountable: true,
       collection_id,
@@ -636,7 +636,7 @@ export default function getSampleProducts ({
       is_giftcard: false,
       weight: 400,
       images: [
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/coffee-mug.png"
+        "https://www.afriomarkets.com/logo.png"
       ],
       options: [
         {

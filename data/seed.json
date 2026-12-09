@@ -7,7 +7,7 @@
   },
   "users": [
     {
-      "email": "admin@medusa-test.com",
+      "email": "admin@afriomarkets.com",
       "password": "supersecret"
     }
   ],
@@ -138,7 +138,7 @@
   ],
   "products": [
     {
-      "title": "Medusa T-Shirt",
+      "title": "Afriomarkets Classic Tee",
       "categories": [
         {
           "id": "pcat_shirts"
@@ -150,10 +150,10 @@
       "is_giftcard": false,
       "weight": 400,
       "images": [
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/tee-black-front.png",
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/tee-black-back.png",
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/tee-white-front.png",
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/tee-white-back.png"
+        "https://www.afriomarkets.com/logo.png",
+        "https://www.afriomarkets.com/logo.png",
+        "https://www.afriomarkets.com/logo.png",
+        "https://www.afriomarkets.com/logo.png"
       ],
       "options": [
         {
@@ -361,7 +361,7 @@
       ]
     },
     {
-      "title": "Medusa Sweatshirt",
+      "title": "Afriomarkets Classic Sweatshirt",
       "categories": [
         {
           "id": "pcat_shirts"
@@ -373,8 +373,8 @@
       "is_giftcard": false,
       "weight": 400,
       "images": [
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/sweatshirt-vintage-front.png",
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/sweatshirt-vintage-back.png"
+        "https://www.afriomarkets.com/logo.png",
+        "https://www.afriomarkets.com/logo.png"
       ],
       "options": [
         {
@@ -471,7 +471,7 @@
       ]
     },
     {
-      "title": "Medusa Sweatpants",
+      "title": "Afriomarkets Cotton Joggers",
       "categories": [
         {
           "id": "pcat_pants"
@@ -483,8 +483,8 @@
       "is_giftcard": false,
       "weight": 400,
       "images": [
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/sweatpants-gray-front.png",
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/sweatpants-gray-back.png"
+        "https://www.afriomarkets.com/logo.png",
+        "https://www.afriomarkets.com/logo.png"
       ],
       "options": [
         {
@@ -581,7 +581,7 @@
       ]
     },
     {
-      "title": "Medusa Shorts",
+      "title": "Afriomarkets Classic Shorts",
       "categories": [
         {
           "id": "pcat_merch"
@@ -593,8 +593,8 @@
       "is_giftcard": false,
       "weight": 400,
       "images": [
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/shorts-vintage-front.png",
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/shorts-vintage-back.png"
+        "https://www.afriomarkets.com/logo.png",
+        "https://www.afriomarkets.com/logo.png"
       ],
       "options": [
         {
@@ -691,7 +691,7 @@
       ]
     },
     {
-      "title": "Medusa Hoodie",
+      "title": "Afriomarkets Essential Hoodie",
       "categories": [
         {
           "id": "pcat_merch"
@@ -706,8 +706,8 @@
       "is_giftcard": false,
       "weight": 400,
       "images": [
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/black_hoodie_front.png",
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/black_hoodie_back.png"
+        "https://www.afriomarkets.com/logo.png",
+        "https://www.afriomarkets.com/logo.png"
       ],
       "options": [
         {
@@ -804,7 +804,7 @@
       ]
     },
     {
-      "title": "Medusa Longsleeve",
+      "title": "Afriomarkets Longsleeve Tee",
       "categories": [
         {
           "id": "pcat_shirts"
@@ -819,8 +819,8 @@
       "is_giftcard": false,
       "weight": 400,
       "images": [
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/ls-black-front.png",
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/ls-black-back.png"
+        "https://www.afriomarkets.com/logo.png",
+        "https://www.afriomarkets.com/logo.png"
       ],
       "options": [
         {
@@ -917,7 +917,7 @@
       ]
     },
     {
-      "title": "Medusa Coffee Mug",
+      "title": "Afriomarkets Artisanal Mug",
       "categories": [
         {
           "id": "pcat_merch"
@@ -932,7 +932,7 @@
       "is_giftcard": false,
       "weight": 400,
       "images": [
-        "https://medusa-public-images.s3.eu-west-1.amazonaws.com/coffee-mug.png"
+        "https://www.afriomarkets.com/logo.png"
       ],
       "options": [
         {

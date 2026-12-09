@@ -1,16 +1,14 @@
 {
-  "name": "medusa-starter-default",
-  "version": "0.0.1",
-  "description": "A starter for Medusa projects.",
-  "author": "Sebastian Rindom <skrindom@gmail.com>",
-  "license": "MIT",
+  "name": "afriomarkets-commerce-backend",
+  "version": "1.0.0",
+  "description": "Afriomarkets Commerce API backend",
+  "author": "Afriomarkets Engineering <engineering@afriomarkets.com>",
+  "license": "PROPRIETARY",
   "keywords": [
-    "sqlite",
     "postgres",
     "typescript",
     "ecommerce",
-    "headless",
-    "medusa"
+    "afriomarkets"
   ],
   "scripts": {
     "clean": "cross-env ./node_modules/.bin/rimraf dist",

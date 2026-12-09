@@ -152,13 +152,13 @@ serve(async (req: Request) => {
       if (medusaRes.ok) {
         medusaData = await medusaRes.json();
         medusaSuccess = true;
-        console.log("[process-onboarding] Medusa provisioned vendor:", medusaData);
+        console.log("[process-onboarding] Afriomarkets Commerce provisioned vendor:", medusaData);
       } else {
         const errText = await medusaRes.text();
-        console.warn(`[process-onboarding] Medusa returned HTTP ${medusaRes.status}:`, errText);
+        console.warn(`[process-onboarding] Afriomarkets Commerce returned HTTP ${medusaRes.status}:`, errText);
       }
     } catch (err: any) {
-      console.warn("[process-onboarding] Failed to reach Medusa backend:", err.message);
+      console.warn("[process-onboarding] Failed to reach Afriomarkets Commerce backend:", err.message);
     }
 
     // 3. Fallback: If Medusa was unreachable, dispatch confirmation SMS directly via Realtime

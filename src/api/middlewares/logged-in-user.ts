@@ -116,9 +116,9 @@ export async function registerLoggedInUser(req: any, res: any, next: any) {
       });
     } catch (err: any) {
       res.clearCookie("jwt");
-      console.error("[registerLoggedInUser] Medusa JWT invalid:", err?.message || err);
+      console.error("[registerLoggedInUser] Session JWT invalid:", err?.message || err);
       return res.status(401).json({
-        message: "Unauthorized: Medusa JWT invalid",
+        message: "Unauthorized: Session token invalid",
       });
     }
   }

@@ -649,7 +649,7 @@ const manageFulfillments = createStep(
                 }
               } catch (e) {
                 logger.error(
-                  `Failed to create shipment in Medusa for ${task.fulfillment_id}:`,
+                  `Failed to create shipment in Afriomarkets Commerce for ${task.fulfillment_id}:`,
                   e
                 );
               }
@@ -718,7 +718,7 @@ const manageFulfillments = createStep(
               );
             } catch (e) {
               logger.error(
-                `Failed to sync delivery metadata in Medusa for ${task.fulfillment_id}:`,
+                `Failed to sync delivery metadata in Afriomarkets Commerce for ${task.fulfillment_id}:`,
                 e
               );
             }
