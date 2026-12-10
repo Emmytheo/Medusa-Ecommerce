@@ -79,7 +79,7 @@ serve(async (req: Request) => {
       body.businessName ||
       body.store_name ||
       body.storeName ||
-      (body.name && !/^\+?\d+$/.test(body.name) ? `${body.name}'s Store` : "AFM Store")
+      (body.name && !/^\+?\d+$/.test(body.name) ? `${body.name}'s Store` : "Afriomarkets Merchant Store")
     ).toString().trim();
 
     const contactName = (

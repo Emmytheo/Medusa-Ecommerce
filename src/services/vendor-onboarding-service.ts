@@ -319,7 +319,10 @@ export class VendorOnboardingService extends TransactionBaseService {
         let store = existingUser.store_id ? await storeRepo.findOne({ where: { id: existingUser.store_id } }) : null;
         if (!store) {
           store = storeRepo.create({
-            name: dto.storeName || (existingUser.metadata?.store_name as string) || "AFM_Store",
+            name:
+              dto.storeName ||
+              (existingUser.metadata?.store_name as string) ||
+              (dto.firstName ? `${dto.firstName}'s Store` : "Afriomarkets Merchant Store"),
             default_currency_code: "ngn",
             metadata: {
               ...(dto.niche ? { niche: dto.niche } : {}),
@@ -412,7 +415,9 @@ export class VendorOnboardingService extends TransactionBaseService {
 
     // 3. New Vendor: Create Store entity
     let store = storeRepo.create({
-      name: dto.storeName || "AFM_Store",
+      name:
+        dto.storeName ||
+        (dto.firstName ? `${dto.firstName}'s Store` : "Afriomarkets Merchant Store"),
       default_currency_code: "ngn",
       metadata: {
         ...(dto.niche ? { niche: dto.niche } : {}),
@@ -598,7 +603,7 @@ export class VendorOnboardingService extends TransactionBaseService {
       dto.business_name ||
       dto.store_name ||
       (dto.name && !/^\+?\d+$/.test(dto.name.trim()) ? `${dto.name.trim()}'s Store` : null) ||
-      `AFM_Store_${cleanPhone.slice(-4)}`
+      `Merchant Store ${cleanPhone.slice(-4)}`
     ).toString().trim();
 
     const resolvedName = (

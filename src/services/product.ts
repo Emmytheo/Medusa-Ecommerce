@@ -185,7 +185,9 @@ class ProductService extends MedusaProductService {
       ];
     }
 
-    return await super.create(productObject);
+    const created = await super.create(productObject);
+    await this.syncMultiCurrencyRegionPrices(created.id);
+    return created;
   }
 
   async update(productId: string, update: any): Promise<Product> {
@@ -198,7 +200,117 @@ class ProductService extends MedusaProductService {
         }
       }
     }
-    return await super.update(productId, update);
+    const updated = await super.update(productId, update);
+    await this.syncMultiCurrencyRegionPrices(productId);
+    return updated;
+  }
+
+  /**
+   * Ensures every variant with at least one positive price has valid `money_amount`
+   * rows across all active platform regions (NGN, USD, GHS, EUR, GBP) using live
+   * `public.exchange_rate` values and matching `region_id`s so storefront/apps
+   * never receive `calculated_price: undefined` (which previously caused `NGNNaN`).
+   */
+  private async syncMultiCurrencyRegionPrices(productId: string): Promise<void> {
+    try {
+      const manager = this.activeManager_;
+      if (!manager || !productId) return;
+
+      const [regions, fxRows, variants] = await Promise.all([
+        manager.query(`SELECT id, LOWER(currency_code) AS currency_code FROM public.region WHERE deleted_at IS NULL`).catch(() => []),
+        manager.query(`SELECT LOWER(currency_code) AS currency_code, average_rate FROM public.exchange_rate`).catch(() => []),
+        manager.query(`SELECT id FROM public.product_variant WHERE product_id = $1 AND deleted_at IS NULL`, [productId]).catch(() => []),
+      ]);
+
+      if (!Array.isArray(variants) || variants.length === 0) return;
+
+      const regionByCurr: Record<string, string> = {};
+      for (const r of regions || []) {
+        if (r?.currency_code && r?.id) regionByCurr[r.currency_code] = r.id;
+      }
+
+      const fxRate: Record<string, number> = {
+        usd: 1,
+        ngn: 1367.78,
+        ghs: 11.87,
+        eur: 0.9121,
+        gbp: 0.7634,
+      };
+      for (const r of fxRows || []) {
+        const code = String(r?.currency_code || "").toLowerCase();
+        const val = Number(r?.average_rate);
+        if (code && Number.isFinite(val) && val > 0) fxRate[code] = val;
+      }
+
+      const targetCurrencies = Array.from(
+        new Set(["ngn", "usd", "ghs", "eur", "gbp", ...Object.keys(regionByCurr)])
+      );
+
+      for (const v of variants) {
+        const existing = await manager.query(
+          `SELECT ma.id, LOWER(ma.currency_code) AS curr, ma.amount, ma.region_id
+           FROM public.product_variant_money_amount pvma
+           JOIN public.money_amount ma ON ma.id = pvma.money_amount_id
+           WHERE pvma.variant_id = $1 AND pvma.deleted_at IS NULL AND ma.deleted_at IS NULL`,
+          [v.id]
+        );
+
+        const byCurr: Record<string, { id: string; curr: string; amount: number; region_id: string | null }> = {};
+        for (const row of existing || []) {
+          const curr = String(row.curr || "").toLowerCase();
+          if (!curr) continue;
+          const amt = Number(row.amount || 0);
+          if (!byCurr[curr] || amt > 0) {
+            byCurr[curr] = { id: row.id, curr, amount: amt, region_id: row.region_id };
+          }
+          if (!row.region_id && regionByCurr[curr]) {
+            await manager.query(
+              `UPDATE public.money_amount SET region_id = $1, updated_at = NOW() WHERE id = $2`,
+              [regionByCurr[curr], row.id]
+            );
+          }
+        }
+
+        const base =
+          (byCurr.ngn && byCurr.ngn.amount > 0 ? byCurr.ngn : null) ||
+          Object.values(byCurr).find((x) => x.amount > 0);
+        if (!base) continue;
+
+        const baseRate = fxRate[base.curr] || 1;
+        const usdMinor = base.amount / baseRate;
+
+        for (const curr of targetCurrencies) {
+          if (byCurr[curr] && byCurr[curr].amount > 0) continue;
+          const rate = fxRate[curr];
+          if (!rate) continue;
+          const convertedMinor = Math.max(50, Math.round(usdMinor * rate));
+          const regId = regionByCurr[curr] || null;
+
+          if (byCurr[curr]) {
+            await manager.query(
+              `UPDATE public.money_amount SET amount = $1, region_id = COALESCE(region_id, $2), updated_at = NOW() WHERE id = $3`,
+              [convertedMinor, regId, byCurr[curr].id]
+            );
+          } else {
+            const randHex = () => Math.random().toString(16).slice(2, 14).toUpperCase() + Date.now().toString(36).toUpperCase();
+            const maId = `ma_${randHex()}`;
+            const pvmaId = `pvma_${randHex()}`;
+            await manager.query(
+              `INSERT INTO public.money_amount (id, currency_code, amount, region_id, created_at, updated_at)
+               VALUES ($1, $2, $3, $4, NOW(), NOW())`,
+              [maId, curr, convertedMinor, regId]
+            );
+            await manager.query(
+              `INSERT INTO public.product_variant_money_amount (id, money_amount_id, variant_id, created_at, updated_at)
+               VALUES ($1, $2, $3, NOW(), NOW())`,
+              [pvmaId, maId, v.id]
+            );
+          }
+        }
+      }
+    } catch (err) {
+      console.warn("[ProductService] syncMultiCurrencyRegionPrices notice:", err);
+    }
   }
 }
 
