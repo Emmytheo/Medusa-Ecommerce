@@ -159,9 +159,6 @@ class ProductService extends MedusaProductService {
     productId: string,
     config?: FindProductConfig
   ): Promise<Product> {
-    if (typeof selector.handle === "string" && selector.handle.trim()) {
-      selector.handle = await this.resolveCanonicalHandle(selector.handle);
-    }
     config ??= {};
     config.relations ??= [];
     config.relations.push("store");
