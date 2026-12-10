@@ -322,7 +322,7 @@ export class VendorOnboardingService extends TransactionBaseService {
             name:
               dto.storeName ||
               (existingUser.metadata?.store_name as string) ||
-              (dto.firstName ? `${dto.firstName}'s Store` : "Afriomarkets Merchant Store"),
+              "Afriomarkets Merchant Store",
             default_currency_code: "ngn",
             metadata: {
               ...(dto.niche ? { niche: dto.niche } : {}),
@@ -415,9 +415,7 @@ export class VendorOnboardingService extends TransactionBaseService {
 
     // 3. New Vendor: Create Store entity
     let store = storeRepo.create({
-      name:
-        dto.storeName ||
-        (dto.firstName ? `${dto.firstName}'s Store` : "Afriomarkets Merchant Store"),
+      name: dto.storeName || "Afriomarkets Merchant Store",
       default_currency_code: "ngn",
       metadata: {
         ...(dto.niche ? { niche: dto.niche } : {}),
