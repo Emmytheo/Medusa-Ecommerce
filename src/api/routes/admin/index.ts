@@ -373,8 +373,13 @@ export function attachAdminRoutes(adminRouter: Router) {
     let idx = 1;
 
     if (name !== undefined) {
+      const cleanName = String(name || "").trim().replace(/\s+/g, " ");
+      if (!cleanName || /^(afm[\s_-]*store|my\s+business|medusa\s+store)$/i.test(cleanName)) {
+        res.status(400).json({ message: "Please provide a valid store trade name." });
+        return;
+      }
       updates.push(`name = $${idx++}`);
-      values.push(name);
+      values.push(cleanName);
     }
     if (default_currency_code !== undefined) {
       updates.push(`default_currency_code = $${idx++}`);

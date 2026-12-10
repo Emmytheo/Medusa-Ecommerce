@@ -146,6 +146,51 @@ class ProductService extends MedusaProductService {
     return product;
   }
 
+  private slugifyHandle(input?: string | null): string {
+    return String(input || "")
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 64);
+  }
+
+  private cleanTitle(input?: string | null): string {
+    return String(input || "").trim().replace(/\s+/g, " ");
+  }
+
+  private async ensureUniqueHandle(
+    rawHandle?: string | null,
+    fallbackTitle?: string | null,
+    excludeProductId?: string
+  ): Promise<string> {
+    let base = this.slugifyHandle(rawHandle) || this.slugifyHandle(fallbackTitle) || "product";
+    if (base.length < 3) base = `${base}-item`;
+    const manager = this.activeManager_;
+    if (!manager) return base;
+
+    try {
+      let candidate = base;
+      for (let attempt = 0; attempt < 25; attempt++) {
+        const rows = excludeProductId
+          ? await manager.query(
+              `SELECT id FROM public.product WHERE LOWER(handle) = LOWER($1) AND id <> $2 LIMIT 1`,
+              [candidate, excludeProductId]
+            )
+          : await manager.query(
+              `SELECT id FROM public.product WHERE LOWER(handle) = LOWER($1) LIMIT 1`,
+              [candidate]
+            );
+        if (!rows || rows.length === 0) return candidate;
+        candidate = attempt < 10 ? `${base}-${attempt + 2}` : `${base}-${Math.random().toString(36).slice(2, 6)}`;
+      }
+      return `${base}-${Date.now().toString(36).slice(-4)}`;
+    } catch {
+      return base;
+    }
+  }
+
   async create(productObject: CreateProductInput): Promise<Product> {
     const user = this.getLoggedInUser();
     if (!productObject.store_id && user?.store_id) {
@@ -160,9 +205,16 @@ class ProductService extends MedusaProductService {
         throw new Error("You can only create products for your own store.");
       }
     }
+    productObject.title = this.cleanTitle(productObject.title);
     if (!productObject.title) {
       throw new Error("Product title is required.");
     }
+
+    // Always normalize and deduplicate URL handle to prevent uppercase/special-char/1-char slugs
+    productObject.handle = await this.ensureUniqueHandle(
+      productObject.handle,
+      productObject.title
+    );
 
     // Enforce pricing before publish: any product created without at least one positive variant price is saved as draft
     if (
@@ -191,6 +243,17 @@ class ProductService extends MedusaProductService {
   }
 
   async update(productId: string, update: any): Promise<Product> {
+    if (typeof update?.title === "string") {
+      update.title = this.cleanTitle(update.title);
+    }
+    if (typeof update?.handle === "string") {
+      const normalized = this.slugifyHandle(update.handle);
+      if (normalized) {
+        update.handle = await this.ensureUniqueHandle(normalized, update.title, productId);
+      } else {
+        delete update.handle;
+      }
+    }
     if (String(update?.status || "").toLowerCase() === "published") {
       const hasInline = this.hasPositiveInlinePrices(update?.variants);
       if (!hasInline) {

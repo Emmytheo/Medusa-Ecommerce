@@ -300,6 +300,14 @@ export class VendorOnboardingService extends TransactionBaseService {
       throw new Error("Invalid or expired OTP code. Please request a new verification code.");
     }
 
+    const normalizeStoreName = (raw?: string | null, fallback = "Afriomarkets Merchant Store"): string => {
+      const cleaned = String(raw || "").trim().replace(/\s+/g, " ");
+      if (!cleaned || /^(afm[\s_-]*store|my\s+business|medusa\s+store)$/i.test(cleaned)) {
+        return fallback;
+      }
+      return cleaned;
+    };
+
     // 2. Check for existing user (Idempotent Retry Handling)
     const existingUser = await userRepo.findOne({
       where: { email: cleanEmail },
@@ -319,10 +327,10 @@ export class VendorOnboardingService extends TransactionBaseService {
         let store = existingUser.store_id ? await storeRepo.findOne({ where: { id: existingUser.store_id } }) : null;
         if (!store) {
           store = storeRepo.create({
-            name:
-              dto.storeName ||
-              (existingUser.metadata?.store_name as string) ||
-              "Afriomarkets Merchant Store",
+            name: normalizeStoreName(
+              dto.storeName || (existingUser.metadata?.store_name as string),
+              "Afriomarkets Merchant Store"
+            ),
             default_currency_code: "ngn",
             metadata: {
               ...(dto.niche ? { niche: dto.niche } : {}),
@@ -415,7 +423,7 @@ export class VendorOnboardingService extends TransactionBaseService {
 
     // 3. New Vendor: Create Store entity
     let store = storeRepo.create({
-      name: dto.storeName || "Afriomarkets Merchant Store",
+      name: normalizeStoreName(dto.storeName, "Afriomarkets Merchant Store"),
       default_currency_code: "ngn",
       metadata: {
         ...(dto.niche ? { niche: dto.niche } : {}),
