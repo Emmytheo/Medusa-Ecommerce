@@ -86,8 +86,15 @@ class ProductService extends MedusaProductService {
         selector.store_id = user.store_id;
       }
     }
-    if (typeof selector.handle === "string" && selector.handle.trim()) {
-      selector.handle = await this.resolveCanonicalHandle(selector.handle);
+    const rawHandle = (selector as any)?.handle;
+    if (typeof rawHandle === "string" && rawHandle.trim()) {
+      (selector as any).handle = await this.resolveCanonicalHandle(rawHandle);
+    } else if (Array.isArray(rawHandle) && rawHandle.length > 0) {
+      (selector as any).handle = await Promise.all(
+        rawHandle.map((h: any) =>
+          typeof h === "string" && h.trim() ? this.resolveCanonicalHandle(h) : h
+        )
+      );
     }
 
     config = config || ({} as FindProductConfig);
@@ -111,8 +118,15 @@ class ProductService extends MedusaProductService {
         selector.store_id = user.store_id;
       }
     }
-    if (typeof selector.handle === "string" && selector.handle.trim()) {
-      selector.handle = await this.resolveCanonicalHandle(selector.handle);
+    const rawHandle = (selector as any)?.handle;
+    if (typeof rawHandle === "string" && rawHandle.trim()) {
+      (selector as any).handle = await this.resolveCanonicalHandle(rawHandle);
+    } else if (Array.isArray(rawHandle) && rawHandle.length > 0) {
+      (selector as any).handle = await Promise.all(
+        rawHandle.map((h: any) =>
+          typeof h === "string" && h.trim() ? this.resolveCanonicalHandle(h) : h
+        )
+      );
     }
     config ??= {};
     if (Array.isArray(config.select) && config.select.length > 0 && !config.select.includes("store_id" as any)) {
