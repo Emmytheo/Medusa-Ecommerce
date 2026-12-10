@@ -47,6 +47,34 @@ class ProductService extends MedusaProductService {
     return user || null;
   }
 
+  private async resolveCanonicalHandle(rawHandle: string): Promise<string> {
+    const trimmed = String(rawHandle || "").trim();
+    if (!trimmed || !this.activeManager_) return rawHandle;
+    try {
+      const exact = await this.activeManager_.query(
+        `SELECT handle FROM public.product WHERE handle = $1 AND deleted_at IS NULL LIMIT 1`,
+        [trimmed]
+      );
+      if (exact && exact.length > 0) return exact[0].handle;
+
+      const norm = this.slugifyHandle(trimmed);
+      const matched = await this.activeManager_.query(
+        `SELECT handle FROM public.product
+         WHERE deleted_at IS NULL
+           AND (
+             LOWER(handle) = LOWER($1)
+             OR LOWER(handle) = LOWER($2)
+             OR (metadata->'legacy_handles') ? $1
+           )
+         LIMIT 1`,
+        [trimmed, norm]
+      );
+      return matched?.[0]?.handle || rawHandle;
+    } catch {
+      return rawHandle;
+    }
+  }
+
   async list(
     selector: ProductSelector,
     config?: FindProductConfig
@@ -57,6 +85,9 @@ class ProductService extends MedusaProductService {
       if (userRole !== "admin") {
         selector.store_id = user.store_id;
       }
+    }
+    if (typeof selector.handle === "string" && selector.handle.trim()) {
+      selector.handle = await this.resolveCanonicalHandle(selector.handle);
     }
 
     config = config || ({} as FindProductConfig);
@@ -79,6 +110,9 @@ class ProductService extends MedusaProductService {
       if (userRole !== "admin") {
         selector.store_id = user.store_id;
       }
+    }
+    if (typeof selector.handle === "string" && selector.handle.trim()) {
+      selector.handle = await this.resolveCanonicalHandle(selector.handle);
     }
     config ??= {};
     if (Array.isArray(config.select) && config.select.length > 0 && !config.select.includes("store_id" as any)) {
@@ -125,6 +159,9 @@ class ProductService extends MedusaProductService {
     productId: string,
     config?: FindProductConfig
   ): Promise<Product> {
+    if (typeof selector.handle === "string" && selector.handle.trim()) {
+      selector.handle = await this.resolveCanonicalHandle(selector.handle);
+    }
     config ??= {};
     config.relations ??= [];
     config.relations.push("store");

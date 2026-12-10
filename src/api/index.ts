@@ -827,45 +827,6 @@ export default (rootDirectory: string): Router | Router[] => {
     next();
   });
 
-  // Case-insensitive & legacy-handle resolution for GET /store/products?handle=...
-  router.get("/store/products", async (req: any, _res, next) => {
-    try {
-      const rawHandle = typeof req.query?.handle === "string" ? req.query.handle.trim() : "";
-      if (rawHandle) {
-        const manager = req.scope?.resolve?.("manager");
-        if (manager) {
-          const exact = await manager.query(
-            `SELECT handle FROM public.product WHERE handle = $1 AND deleted_at IS NULL LIMIT 1`,
-            [rawHandle]
-          );
-          if (!exact || exact.length === 0) {
-            const norm = rawHandle
-              .normalize("NFKD")
-              .replace(/[\u0300-\u036f]/g, "")
-              .toLowerCase()
-              .replace(/[^a-z0-9]+/g, "-")
-              .replace(/^-+|-+$/g, "");
-            const matched = await manager.query(
-              `SELECT handle FROM public.product
-               WHERE deleted_at IS NULL
-                 AND (
-                   LOWER(handle) = LOWER($1)
-                   OR LOWER(handle) = LOWER($2)
-                   OR (metadata->'legacy_handles') ? $1
-                 )
-               LIMIT 1`,
-              [rawHandle, norm]
-            );
-            if (matched?.[0]?.handle) {
-              req.query.handle = matched[0].handle;
-            }
-          }
-        }
-      }
-    } catch {}
-    next();
-  });
-
   // ── Health Probes & Dynamic Store Shipping Estimate ───────────────────────
   router.get("/store/ping", cors(storeCorsOptions), (_req, res) => {
     res.status(200).json({ status: "ok", service: "afriomarkets-commerce", timestamp: new Date().toISOString() });
