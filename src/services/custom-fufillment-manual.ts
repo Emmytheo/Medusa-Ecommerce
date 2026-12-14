@@ -1172,7 +1172,7 @@ class CustomManualFulfillmentService extends AbstractFulfillmentService {
       try {
         const peer = await fulfillmentRepo.findOne({ where: { id: peerId } });
         if (!peer || peer.canceled_at) return; // Guard against infinite recursion & duplicate cancels
-        await fulfillmentService.cancelFulfillment(peerId);
+        await (fulfillmentService as any).cancelFulfillment(peer);
       } catch (err) {
         console.warn(
           `Failed to cancel linked fulfillment ${peerId}:`,
