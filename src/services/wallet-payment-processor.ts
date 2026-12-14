@@ -43,7 +43,8 @@ class WalletPaymentProcessorService extends TransactionBaseService {
     amount: number,
     currency: string,
     type: "debit" | "credit",
-    metadata?: Record<string, unknown>
+    metadata?: Record<string, unknown>,
+    options?: { holdInEscrow?: boolean }
   ): Promise<WalletAccountTransaction> {
     const walletRepo = this.activeManager_.withRepository(
       this.walletRepository
@@ -60,22 +61,26 @@ class WalletPaymentProcessorService extends TransactionBaseService {
       throw new Error("Insufficient funds");
     }
 
+    const holdInEscrow = type === "credit" && Boolean(options?.holdInEscrow);
     const adjustment = type === "credit" ? amount : -amount;
 
-    // Update wallet balance for the specified currency
-    await this.walletRepository.updateBalance(userId, currency, adjustment);
+    // Only credit withdrawable balance immediately when NOT held in escrow
+    if (!holdInEscrow) {
+      await this.walletRepository.updateBalance(userId, currency, adjustment);
+      await this.walletAccountRepository.updateAccountBalance(walletAccountId, adjustment);
+    }
 
-    const wa = await this.walletAccountRepository.updateAccountBalance(walletAccountId, adjustment);
-
-    // console.log(wa);
-    // Record the transaction
     const transaction = await walletAccountTransactionRepo.createTransaction(
       walletAccountId,
       parseFloat(amount.toFixed(2)),
       currency,
       type,
-      metadata
-      // this.manager_
+      {
+        ...metadata,
+        escrow_held: holdInEscrow,
+        escrow_credited_to_balance: !holdInEscrow,
+        escrow_stage: holdInEscrow ? "held_until_pod" : "credited",
+      }
     );
 
     return transaction;

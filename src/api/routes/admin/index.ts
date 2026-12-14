@@ -9,6 +9,7 @@ import vendorWalletRoutes from "./vendor-wallet";
 import vendorOnboardingRoutes from "./vendor-onboarding";
 import attachNotificationRoutes from "./notification-routes";
 import attachAdminMediaRoutes from "./media";
+import attachLogisticsRoutes from "./logistics";
 import { createClient } from "@supabase/supabase-js";
 import CustomManualFulfillmentService, { invalidateShippingRulesCache } from "../../../services/custom-fufillment-manual";
 import EmailService from "../../../services/email-service";
@@ -951,7 +952,38 @@ export function attachAdminRoutes(adminRouter: Router) {
 
     const svc = new CustomManualFulfillmentService(req.scope.cradle, {});
     const normalizedState = svc.normalizeStateName(String(origin_state));
-    const orgId = logistics_org_id ? String(logistics_org_id).trim() : null;
+
+    // Security guard: non-SuperAdmin logistics orgs can ONLY edit their own org's tariffs, never the global matrix
+    const reqUserId = getUserIdFromRequest(req);
+    let actorIsSuperAdmin = false;
+    let actorOrgId: string | null = null;
+    if (reqUserId) {
+      try {
+        const uRows = getRows(
+          await manager.query(`SELECT role, store_id, metadata FROM public."user" WHERE id = $1 LIMIT 1`, [reqUserId])
+        );
+        const u = uRows[0];
+        if (u) {
+          const m = u.metadata || {};
+          const scopes = Array.isArray(m.allowed_scopes) ? m.allowed_scopes : [];
+          actorIsSuperAdmin =
+            Boolean(m.is_super_admin) ||
+            scopes.includes("admin") ||
+            (u.role === "admin" && !u.store_id && !m.logistics_org_id);
+          actorOrgId = m.logistics_org_id ? String(m.logistics_org_id) : null;
+        }
+      } catch (_) {}
+    }
+
+    let orgId = logistics_org_id ? String(logistics_org_id).trim() : null;
+    if (!actorIsSuperAdmin) {
+      if (!actorOrgId) {
+        res.status(403).json({ message: "Only Platform Admins or Logistics Organization Admins can edit shipping tariffs." });
+        return;
+      }
+      orgId = actorOrgId;
+    }
+
     const baseFare = Number(base_fare_ngn ?? 2500);
     const weightCost = Number(weight_cost_per_kg_ngn ?? 60);
     const faresJson = JSON.stringify(state_fares && typeof state_fares === "object" ? state_fares : {});
@@ -961,7 +993,7 @@ export function attachAdminRoutes(adminRouter: Router) {
       const ex = getRows(
         orgId
           ? await manager.query(
-              `SELECT id FROM public.shipping_rate_rules WHERE origin_state = $1 AND logistics_org_id::text = $2 LIMIT 1`,
+              `SELECT id FROM public.shipping_rate_rules WHERE origin_state = $1 AND logistics_org_id = $2 LIMIT 1`,
               [normalizedState, orgId]
             )
           : await manager.query(
@@ -1065,4 +1097,5 @@ export function attachAdminRoutes(adminRouter: Router) {
   vendorWalletRoutes(adminRouter);
   attachNotificationRoutes(adminRouter);
   attachAdminMediaRoutes(adminRouter);
+  attachLogisticsRoutes(adminRouter);
 }

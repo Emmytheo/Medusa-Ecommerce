@@ -73,10 +73,10 @@ async function getSupabaseFromContainerOrEnv(
   }
 
   const url = process.env.SUPABASE_URL;
-  const key = process.env.SUPABASE_ANON_KEY;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
   if (!url || !key) {
     throw new Error(
-      "Supabase client not registered in container and SUPABASE_URL / SUPABASE_ANON_KEY not set"
+      "Supabase client not registered in container and SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY not set"
     );
   }
   return createClient(url, key);
@@ -127,37 +127,38 @@ const manageFulfillments = createStep(
     };
 
     const sendTemplatedNotification = async (event: string, eventData: any) => {
-      const templateName = templateMap[event];
-      if (!templateName) return;
-
-      let data = eventData;
-      let to = '';
-
-      if (event === 'order.placed') {
-        to = eventData.customer.email;
-      } else {
-        // For fulfillment events, fetch order
-        const fulfillment = await fulfillmentRepo.findOne({
-          where: { id: eventData.fulfillment_id },
-          relations: ['order', 'order.customer']
+      try {
+        let to = "";
+        let displayId: any = "";
+        if (event === "order.placed") {
+          to = eventData?.customer?.email || eventData?.email || "";
+          displayId = eventData?.display_id || "";
+        } else if (eventData?.fulfillment_id) {
+          const fulfillment = await fulfillmentRepo.findOne({
+            where: { id: eventData.fulfillment_id },
+            relations: ["order", "order.customer"],
+          });
+          to = fulfillment?.order?.customer?.email || fulfillment?.order?.email || "";
+          displayId = fulfillment?.order?.display_id || "";
+        }
+        if (!to) return;
+        const fromAddr = process.env.SMTP_FROM || process.env.SMTP_USER || "no-reply@afriomarkets.com";
+        const subjectMap: Record<string, string> = {
+          "fulfillment.packing.updated": `Your Order #${displayId} Is Being Packed`,
+          "fulfillment.packing.confirmed": `Your Order #${displayId} Is Packed & Ready for Dispatch`,
+          "fulfillment.shipping.updated": `Your Order #${displayId} Has Shipped`,
+          "fulfillment.delivery.updated": `Delivery Update for Order #${displayId}`,
+          "order.placed": `Order #${displayId} Confirmation`,
+        };
+        await transporter.sendMail({
+          from: fromAddr,
+          to,
+          subject: subjectMap[event] || `Afriomarkets Order #${displayId} Update`,
+          html: `<div style="font-family:Arial,sans-serif;max-width:520px;margin:auto;padding:24px;border:1px solid #eaeaea;border-radius:12px;"><h2 style="color:#344F16;margin-top:0;">${subjectMap[event] || "Order Update"}</h2><p>Your Afriomarkets order <strong>#${displayId}</strong> has a new fulfillment update (${event}).</p><p><a href="https://www.afriomarkets.com/account/orders" style="background:#344F16;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:bold;">View Order Status</a></p></div>`,
         });
-        data = { ...eventData, fulfillment, order: fulfillment.order, customer: fulfillment.order.customer };
-        to = fulfillment.order.customer.email;
+      } catch (mailErr: any) {
+        logger.warn(`[manageFulfillments] Notification email skipped for ${event}: ${mailErr?.message || mailErr}`);
       }
-
-      const email = new EmailTemplates({
-        message: { from: 'rayvvin01@gmail.com' },
-        transport: transporter,
-        views: { root: 'data/emailTemplates' },
-        send: true
-      });
-      // console.log("Sending email to:", to, "using template:", templateName, data);
-
-      await email.send({
-        template: templateName,
-        message: { to },
-        locals: { order: data, customer: data.customer, env: process.env }
-      });
     };
 
     logger.info(
@@ -300,7 +301,7 @@ const manageFulfillments = createStep(
                 )
                 .eq(
                   "fulfillment_provider",
-                  fulfillmentRow?.fulfillment_provider
+                  fulfillmentRow?.provider_id || "custom-fulfillment-manual"
                 )
                 .limit(1)
                 .maybeSingle();
@@ -370,9 +371,9 @@ const manageFulfillments = createStep(
                       .update({
                         order_ids: existingOrderIds,
                         fulfillment_ids: existingFulfillmentIds,
-                        region_id: log_region_data?.[0].region_id ?? null,
+                        region_id: log_region_data?.region_id ?? existingPickup.region_id ?? null,
                         logistics_org_id:
-                          log_region_data?.[0].logistics_org_id ?? null,
+                          log_region_data?.logistics_org_id ?? existingPickup.logistics_org_id ?? null,
                       })
                       .eq("id", existingPickup.id)
                       .select()
@@ -827,17 +828,16 @@ const manageFulfillments = createStep(
                   `Sending admin copy of order confirmation email for order ${order.id}`
                 );
 
-                // For admin, we need to send directly since sendTemplatedNotification expects fulfillment events for non-order.placed
-                await transporter.sendMail({
-                  from: "rayvvin01@gmail.com",
-                  to: "rayvvin01@gmail.com",
-                  subject: "Order Confirmation - Admin Copy",
-                  html: `<h1>Order Placed</h1><p>Order ${order.id} has been placed by customer ${order.customer.email}.</p>`,
-                });
-
-                logger.info(
-                  `Successfully sent admin copy of order confirmation email to rayvvin01@gmail.com`
-                );
+                // Admin copy via configured support email (if set)
+                const opsEmail = process.env.ADMIN_ORDER_ALERT_EMAIL || process.env.SMTP_USER;
+                if (opsEmail) {
+                  await transporter.sendMail({
+                    from: process.env.SMTP_FROM || opsEmail,
+                    to: opsEmail,
+                    subject: `Order Confirmation - Ops Copy (#${order.display_id})`,
+                    html: `<h1>Order Placed</h1><p>Order #${order.display_id} (${order.id}) has been placed by customer ${order.customer?.email || order.email}.</p>`,
+                  });
+                }
               } catch (notificationError) {
                 logger.error(
                   `Error sending notification for order ${parentOrderId}:`,

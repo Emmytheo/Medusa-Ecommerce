@@ -1,6 +1,7 @@
 import { Router } from "express";
 import customRouteHandler from "./custom-route-handler";
 import attachStoreMediaRoutes from "./media";
+import attachStoreTrackingRoutes from "./tracking";
 import { wrapHandler } from "@medusajs/utils";
 
 // Initialize a custom router
@@ -15,4 +16,7 @@ export function attachStoreRoutes(storeRouter: Router) {
 
   // Platform-wide multi-provider video/media read endpoint
   attachStoreMediaRoutes(storeRouter);
+
+  // Public & authenticated shipment/order tracking endpoints
+  attachStoreTrackingRoutes(storeRouter);
 }

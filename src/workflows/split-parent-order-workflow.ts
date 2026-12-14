@@ -37,6 +37,8 @@ import { Store } from "../models/store";
 import OrderService from "../services/order";
 import ProductService from "../services/product";
 import EmailService from "../services/email-service";
+import CustomManualFulfillmentService from "../services/custom-fufillment-manual";
+import LogisticsOrchestrator from "../services/logistics-orchestrator";
 import UserRepository from "src/repositories/user";
 import StoreRepository from "src/repositories/store";
 
@@ -192,7 +194,8 @@ const splitOrder = createStep("splitOrder", async (input: WorkflowInput, context
       amount,
       currencyCode,
       "credit",
-      metadata
+      metadata,
+      { holdInEscrow: true }
     );
   }
 
@@ -378,6 +381,73 @@ const splitOrder = createStep("splitOrder", async (input: WorkflowInput, context
     }
 
 
+    // Pre-compute accurate per-vendor shipping leg breakdown so multi-vendor child orders do NOT duplicate full parent shipping cost
+    const storeIdsList = Object.keys(groupedItems);
+    const parentShippingTotalMinor = (order.shipping_methods || []).reduce(
+      (sum, sm) => sum + Number(sm.price || 0),
+      0
+    );
+    const perStoreShippingMinor: Record<string, number> = {};
+    if (storeIdsList.length === 1) {
+      perStoreShippingMinor[storeIdsList[0]] = parentShippingTotalMinor;
+    } else if (storeIdsList.length > 1 && parentShippingTotalMinor > 0) {
+      try {
+        const fulSvc = new CustomManualFulfillmentService((container as any).cradle || container, {});
+        const firstOptName = String((order.shipping_methods?.[0] as any)?.shipping_option?.name || "").toLowerCase();
+        const speedKey = firstOptName.includes("overnight") || firstOptName.includes("priority")
+          ? "overnight"
+          : firstOptName.includes("express")
+          ? "express"
+          : "standard";
+        const destCountry = (order.shipping_address?.country_code || "NG").toUpperCase();
+        const destState = order.shipping_address?.province || "";
+        const destCity = order.shipping_address?.city || "";
+
+        const rawLegWeights: Record<string, number> = {};
+        let totalRawLegNgn = 0;
+        for (const sid of storeIdsList) {
+          const legOrigin = (await fulSvc.getVendorGeo(sid)) || { country: "NG", province: "Lagos", city: "lagos" };
+          const legWeightKg = (groupedItems[sid] as LineItem[]).reduce((acc, it: any) => {
+            const w = Number(it.variant?.weight || 0);
+            const kg = w >= 50 ? w / 1000 : w > 0 ? w : 1;
+            return acc + kg * Math.max(1, Number(it.quantity || 1));
+          }, 0);
+          const est = await fulSvc.estimateShipping({
+            origin_country: legOrigin.country,
+            origin_state: legOrigin.province,
+            origin_city: legOrigin.city,
+            destination_country: destCountry,
+            destination_state: destState,
+            destination_city: destCity,
+            weight_kg: legWeightKg,
+            currency_code: order.currency_code || "ngn",
+          });
+          const legNgn = Number(est?.options?.[speedKey]?.amount_ngn || est?.options?.standard?.amount_ngn || 2500);
+          rawLegWeights[sid] = Math.max(1, legNgn);
+          totalRawLegNgn += rawLegWeights[sid];
+        }
+
+        let allocated = 0;
+        storeIdsList.forEach((sid, idx) => {
+          if (idx === storeIdsList.length - 1) {
+            perStoreShippingMinor[sid] = Math.max(0, parentShippingTotalMinor - allocated);
+          } else {
+            const share = Math.round((parentShippingTotalMinor * rawLegWeights[sid]) / Math.max(1, totalRawLegNgn));
+            perStoreShippingMinor[sid] = share;
+            allocated += share;
+          }
+        });
+      } catch (_) {
+        const equalShare = Math.round(parentShippingTotalMinor / storeIdsList.length);
+        let allocated = 0;
+        storeIdsList.forEach((sid, idx) => {
+          perStoreShippingMinor[sid] =
+            idx === storeIdsList.length - 1 ? Math.max(0, parentShippingTotalMinor - allocated) : equalShare;
+          allocated += perStoreShippingMinor[sid];
+        });
+      }
+    }
+
     for (const store_id in groupedItems) {
       logger.info(`creating lineitems for ${store_id}`);
       // Create line items
@@ -392,14 +462,31 @@ const splitOrder = createStep("splitOrder", async (input: WorkflowInput, context
         }
       );
 
-
-      const shipping_methods = order.shipping_methods.map((sh_mth) => {
+      const storeShippingMinor = perStoreShippingMinor[store_id] ?? parentShippingTotalMinor;
+      const shipping_methods = order.shipping_methods.map((sh_mth, idx) => {
         return {
           option_id: sh_mth.shipping_option_id,
           data: sh_mth.data,
-          price: sh_mth.price,
+          price: idx === 0 ? storeShippingMinor : 0,
         };
       });
+
+      // Resolve smart auto-routed logistics hub for this vendor's state (Hybrid fulfillment queue)
+      const storeForRouting = await getStore(store_id);
+      const stMeta: any = storeForRouting?.metadata || {};
+      const vendorState =
+        (typeof stMeta?.state === "string" && stMeta.state) ||
+        (typeof stMeta?.state?.name === "string" && stMeta.state.name) ||
+        (typeof stMeta?.province === "string" && stMeta.province) ||
+        null;
+      let routedHub: any = null;
+      try {
+        routedHub = await LogisticsOrchestrator.resolveLogisticsOrgForState(
+          manager,
+          vendorState,
+          order.region_id
+        );
+      } catch (_) {}
 
       var newDraftOrder = await draftOrderService.create({
         email: order.email,
@@ -412,7 +499,15 @@ const splitOrder = createStep("splitOrder", async (input: WorkflowInput, context
         customer_id: order.customer_id,
         shipping_methods: shipping_methods,
         items: items,
-        metadata: { type: 'childOrder', parent: order.id }
+        metadata: {
+          type: "childOrder",
+          parent: order.id,
+          fulfillment_queue_status: "awaiting_pack",
+          recommended_logistics_org_id: routedHub?.org ? String(routedHub.org.id) : null,
+          recommended_logistics_org_name: routedHub?.org?.name || null,
+          recommended_station_id: routedHub?.station ? String(routedHub.station.id) : null,
+          recommended_route_strategy: routedHub?.routeStrategy || null,
+        },
       });
 
 
