@@ -162,7 +162,7 @@ async function resolveAccessibleStores(manager: any, actor: ResolvedUserActor) {
     manager
       .query(
         `SELECT id, market_name, state, state_id
-         FROM public.markets
+         FROM public.market
          ORDER BY market_name ASC
          LIMIT 500`
       )
