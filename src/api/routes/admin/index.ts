@@ -10,6 +10,7 @@ import vendorOnboardingRoutes from "./vendor-onboarding";
 import attachNotificationRoutes from "./notification-routes";
 import attachAdminMediaRoutes from "./media";
 import attachLogisticsRoutes from "./logistics";
+import attachMarketAgentRoutes from "./market-agent";
 import { createClient } from "@supabase/supabase-js";
 import CustomManualFulfillmentService, { invalidateShippingRulesCache } from "../../../services/custom-fufillment-manual";
 import EmailService from "../../../services/email-service";
@@ -1098,4 +1099,5 @@ export function attachAdminRoutes(adminRouter: Router) {
   attachNotificationRoutes(adminRouter);
   attachAdminMediaRoutes(adminRouter);
   attachLogisticsRoutes(adminRouter);
+  attachMarketAgentRoutes(adminRouter);
 }

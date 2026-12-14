@@ -904,72 +904,79 @@ class CustomManualFulfillmentService extends AbstractFulfillmentService {
         // throw new Error("Fulfillment already exists for parent order");
         return { data: {}, labels: [] };
       } else {
-        const parentItemsToFulfill = parentOrder.items.filter((item) =>
-          items.some((childItem) => childItem.variant_id === item.variant_id)
-        );
-
-        // Extract the shipping method from the parent order
-        const shippingMethod = parentOrder.shipping_methods?.[0]; // Select first shipping method (or your logic)
-
-        // Prepare shipping method data
-        const shippingMethodData = {
-          ...shippingMethod,
-        };
-
-        // Create a new Fulfillment instance (this invokes any private methods like `beforeInsert`)
-        const newFulfillment = new Fulfillment();
-
-        // Manually set the properties on the Fulfillment instance
-        newFulfillment.order_id = order.id; // Set order ID
-        newFulfillment.items = buildFulfillmentItems(parentItemsToFulfill); // Set fulfillment items
-        newFulfillment.metadata = {
-          linked_child_order_id: order.id,
-          linked_child_fulfillment_id: fulfillment.id,
-        };
-        newFulfillment.claim_order_id = null; // Set to null or default if not needed
-        newFulfillment.claim_order = null; // Same as above
-        newFulfillment.swap_id = null; // Same as above
-        newFulfillment.swap = null; // Same as above
-        //   newFulfillment.status = "pending"; // Or set the appropriate default status
-        newFulfillment.updated_at = new Date(); // Set the updated_at timestamp
-
-        // Create the fulfillment for the parent order
-        await orderService.createFulfillment(
-          parentOrder.id,
-          newFulfillment.items,
-          {
-            metadata: newFulfillment.metadata,
+        // Match only unfulfilled quantities on the parent order corresponding to the child items
+        const parentFulfillmentItems: Array<{ item_id: string; quantity: number }> = [];
+        for (const childItem of items) {
+          const parentMatch = (parentOrder.items || []).find(
+            (pItem) =>
+              pItem.variant_id === childItem.variant_id &&
+              Math.max(0, Number(pItem.quantity || 0) - Number(pItem.fulfilled_quantity || 0)) > 0
+          );
+          if (!parentMatch) continue;
+          const remaining = Math.max(
+            0,
+            Number(parentMatch.quantity || 0) - Number(parentMatch.fulfilled_quantity || 0)
+          );
+          const qtyToFulfill = Math.min(Number(childItem.quantity || 1), remaining);
+          if (qtyToFulfill > 0) {
+            parentFulfillmentItems.push({
+              item_id: parentMatch.id,
+              quantity: qtyToFulfill,
+            });
           }
-        );
+        }
 
-        const parentOrderUpdated = await orderRepo.findOne({
-          where: { id: parentOrder.id },
-          relations: [
-            "items",
-            "fulfillments",
-            "fulfillments.items",
-            "fulfillments.items.item",
-            "shipping_methods",
-          ],
-        });
+        if (parentFulfillmentItems.length > 0) {
+          const linkMetadata = {
+            linked_child_order_id: order.id,
+            linked_child_fulfillment_id: fulfillment.id,
+            linked_store_id: (order as any).store_id || order.metadata?.store_id || null,
+          };
 
-        const existingParentFulfillment = this.findExistingFulfillment(
-          parentOrderUpdated,
-          order,
-          fulfillment,
-          items
-        );
+          // Create the corresponding fulfillment on the parent order
+          await orderService.createFulfillment(
+            parentOrder.id,
+            parentFulfillmentItems,
+            {
+              metadata: linkMetadata,
+              no_notification: true,
+            }
+          );
 
-        // Sync metadata for both child and parent fulfillments
-        await this.updateFulfillmentMetadata(existingParentFulfillment.id, {
-          linked_child_fulfillment_id: fulfillment.id,
-          linked_child_order_id: fulfillment.order_id,
-        });
+          const parentOrderUpdated = await orderRepo.findOne({
+            where: { id: parentOrder.id },
+            relations: [
+              "items",
+              "fulfillments",
+              "fulfillments.items",
+              "fulfillments.items.item",
+              "shipping_methods",
+            ],
+          });
 
-        await this.updateFulfillmentMetadata(fulfillment.id, {
-          linked_parent_fulfillment_id: existingParentFulfillment.id,
-          linked_parent_order_id: existingParentFulfillment.order_id,
-        });
+          const existingParentFulfillment = parentOrderUpdated
+            ? this.findExistingFulfillment(
+                parentOrderUpdated,
+                order,
+                fulfillment,
+                items
+              )
+            : undefined;
+
+          if (existingParentFulfillment) {
+            // Sync bidirectional links for both child and parent fulfillments
+            await this.updateFulfillmentMetadata(existingParentFulfillment.id, {
+              linked_child_fulfillment_id: fulfillment.id,
+              linked_child_order_id: fulfillment.order_id,
+              linked_store_id: (order as any).store_id || order.metadata?.store_id || null,
+            });
+
+            await this.updateFulfillmentMetadata(fulfillment.id, {
+              linked_parent_fulfillment_id: existingParentFulfillment.id,
+              linked_parent_order_id: existingParentFulfillment.order_id,
+            });
+          }
+        }
       }
 
       return {
@@ -992,27 +999,44 @@ class CustomManualFulfillmentService extends AbstractFulfillmentService {
     childFulfillment: Fulfillment,
     childItems: LineItem[]
   ): Fulfillment | undefined {
-    return parentOrder.fulfillments.find((f) => {
-      // Check metadata match
-      const metaMatch =
-        f.metadata?.linked_child_order_id === childOrder.id &&
-        f.metadata?.linked_child_fulfillment_id === childFulfillment.id;
+    const activeFulfillments = (parentOrder.fulfillments || []).filter(
+      (f) => !f.canceled_at
+    );
 
-      // Check line items match (by variant_id and quantity)
+    // 1. Prefer exact bidirectional metadata link first
+    const byMeta = activeFulfillments.find(
+      (f) =>
+        (f.metadata?.linked_child_fulfillment_id &&
+          f.metadata.linked_child_fulfillment_id === childFulfillment.id) ||
+        (f.metadata?.linked_child_order_id === childOrder.id &&
+          !f.metadata?.linked_child_fulfillment_id)
+    );
+    if (byMeta) return byMeta;
+
+    // 2. Fallback: exact line-item signature match (ignoring fulfillments already bound to another child)
+    const childItemSet = new Set(
+      (childItems || [])
+        .filter((item) => item?.variant_id)
+        .map((item) => `${item.variant_id}:${item.quantity}`)
+    );
+    if (childItemSet.size === 0) return undefined;
+
+    return activeFulfillments.find((f) => {
+      if (
+        f.metadata?.linked_child_order_id &&
+        f.metadata.linked_child_order_id !== childOrder.id
+      ) {
+        return false;
+      }
       const parentItemSet = new Set(
-        (f.items || []).map(
-          (item) => `${item.item.variant_id}:${item.quantity}`
-        )
+        (f.items || [])
+          .filter((item) => item?.item?.variant_id)
+          .map((item) => `${item.item.variant_id}:${item.quantity}`)
       );
-      const childItemSet = new Set(
-        childItems.map((item) => `${item.variant_id}:${item.quantity}`)
-      );
-
-      const itemsMatch =
+      return (
         parentItemSet.size === childItemSet.size &&
-        [...parentItemSet].every((key) => childItemSet.has(key));
-
-      return metaMatch || itemsMatch;
+        [...parentItemSet].every((key) => childItemSet.has(key))
+      );
     });
   }
 
@@ -1138,33 +1162,31 @@ class CustomManualFulfillmentService extends AbstractFulfillmentService {
   async cancelFulfillment(fulfillment: Record<string, unknown>): Promise<any> {
     const fulfillmentService = this.container
       .fulfillmentService as FulfillmentService;
+    const fulfillmentRepo = this.container
+      .fulfillmentRepository as typeof FulfillmentRepository;
 
     const metadata = fulfillment.metadata as Record<string, any> | undefined;
 
-    if (metadata?.linked_parent_fulfillment_id) {
+    const safeCancelPeer = async (peerId?: string | null) => {
+      if (!peerId || typeof peerId !== "string") return;
       try {
-        await fulfillmentService.cancelFulfillment(
-          metadata.linked_parent_fulfillment_id
-        );
+        const peer = await fulfillmentRepo.findOne({ where: { id: peerId } });
+        if (!peer || peer.canceled_at) return; // Guard against infinite recursion & duplicate cancels
+        await fulfillmentService.cancelFulfillment(peerId);
       } catch (err) {
         console.warn(
-          `Failed to cancel linked parent fulfillment ${metadata.linked_parent_fulfillment_id}:`,
+          `Failed to cancel linked fulfillment ${peerId}:`,
           err
         );
       }
+    };
+
+    if (metadata?.linked_parent_fulfillment_id) {
+      await safeCancelPeer(metadata.linked_parent_fulfillment_id);
     }
 
     if (metadata?.linked_child_fulfillment_id) {
-      try {
-        await fulfillmentService.cancelFulfillment(
-          metadata.linked_child_fulfillment_id
-        );
-      } catch (err) {
-        console.warn(
-          `Failed to cancel linked child fulfillment ${metadata.linked_child_fulfillment_id}:`,
-          err
-        );
-      }
+      await safeCancelPeer(metadata.linked_child_fulfillment_id);
     }
 
     return {};

@@ -459,7 +459,7 @@ export class LogisticsOrchestrator {
           [Boolean(opts.markShipped), nowIso, JSON.stringify(nextTrackings), JSON.stringify(metaPatch), f.id]
         );
 
-        // Also sync linked parent fulfillment directly if referenced
+        // Also sync linked parent fulfillment directly (by explicit ID or linked_child_order_id)
         const linkedParentFulId = f.metadata?.linked_parent_fulfillment_id;
         if (linkedParentFulId) {
           await manager.query(
@@ -468,8 +468,28 @@ export class LogisticsOrchestrator {
                  tracking_numbers = $3::jsonb,
                  metadata = COALESCE(metadata, '{}'::jsonb) || $4::jsonb,
                  updated_at = $2::timestamptz
-             WHERE id = $5`,
+             WHERE id = $5 AND canceled_at IS NULL`,
             [Boolean(opts.markShipped), nowIso, JSON.stringify(nextTrackings), JSON.stringify(metaPatch), linkedParentFulId]
+          );
+        } else if (parentId) {
+          await manager.query(
+            `UPDATE public.fulfillment
+             SET shipped_at = CASE WHEN $1::boolean AND shipped_at IS NULL THEN $2::timestamptz ELSE shipped_at END,
+                 tracking_numbers = $3::jsonb,
+                 metadata = COALESCE(metadata, '{}'::jsonb) || $4::jsonb,
+                 updated_at = $2::timestamptz
+             WHERE order_id = $5
+               AND canceled_at IS NULL
+               AND (metadata->>'linked_child_order_id' = $6 OR metadata->>'linked_child_fulfillment_id' = $7)`,
+            [
+              Boolean(opts.markShipped),
+              nowIso,
+              JSON.stringify(nextTrackings),
+              JSON.stringify(metaPatch),
+              parentId,
+              orderId,
+              f.id,
+            ]
           );
         }
       }
@@ -495,7 +515,7 @@ export class LogisticsOrchestrator {
       }
     }
 
-    // Recompute every affected Parent Order's aggregate fulfillment & completion status
+    // Recompute every affected Parent Order's aggregate fulfillment & completion status accurately across all active child orders
     for (const parentId of Array.from(touchedParentIds)) {
       const siblings = getRows(
         await manager.query(
@@ -505,15 +525,39 @@ export class LogisticsOrchestrator {
       );
       if (siblings.length === 0) continue;
 
-      const allShipped = siblings.every((s) => s.fulfillment_status === "shipped" || s.status === "completed");
-      const someShipped = siblings.some((s) => s.fulfillment_status === "shipped" || s.status === "completed");
       const allCompleted = siblings.every((s) => s.status === "completed");
+      const allShipped = siblings.every(
+        (s) => s.fulfillment_status === "shipped" || s.status === "completed"
+      );
+      const someShipped = siblings.some(
+        (s) =>
+          s.fulfillment_status === "shipped" ||
+          s.fulfillment_status === "partially_shipped" ||
+          s.status === "completed"
+      );
+      const allFulfilled = siblings.every(
+        (s) =>
+          s.fulfillment_status === "fulfilled" ||
+          s.fulfillment_status === "shipped" ||
+          s.status === "completed"
+      );
+      const someFulfilled = siblings.some(
+        (s) =>
+          s.fulfillment_status === "fulfilled" ||
+          s.fulfillment_status === "partially_fulfilled" ||
+          s.fulfillment_status === "shipped" ||
+          s.status === "completed"
+      );
 
       const parentFulStatus = allShipped
         ? "shipped"
         : someShipped
         ? "partially_shipped"
-        : "fulfilled";
+        : allFulfilled
+        ? "fulfilled"
+        : someFulfilled
+        ? "partially_fulfilled"
+        : "not_fulfilled";
 
       if (allCompleted) {
         await manager.query(
@@ -524,34 +568,13 @@ export class LogisticsOrchestrator {
            WHERE id = $2 AND status != 'canceled'`,
           [nowIso, parentId]
         );
-      } else if (someShipped) {
+      } else {
         await manager.query(
           `UPDATE public."order"
            SET fulfillment_status = $1,
                updated_at = $2::timestamptz
            WHERE id = $3 AND status != 'canceled'`,
           [parentFulStatus, nowIso, parentId]
-        );
-      }
-
-      // Sync parent fulfillment shipped_at if not yet set and all/any child shipped
-      if (opts.markShipped) {
-        await manager.query(
-          `UPDATE public.fulfillment
-           SET shipped_at = COALESCE(shipped_at, $1::timestamptz),
-               metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb,
-               updated_at = $1::timestamptz
-           WHERE order_id = $3 AND canceled_at IS NULL`,
-          [
-            nowIso,
-            JSON.stringify({
-              ...(opts.trackingNumber ? { tracking_number: opts.trackingNumber, tracking_url: buildPublicTrackingUrl(opts.trackingNumber) } : {}),
-              ...(opts.milestone ? { delivery_status: opts.milestone } : {}),
-              ...(opts.deliveredAt ? { delivered_at: opts.deliveredAt } : {}),
-              ...(opts.completedAt ? { completed_at: opts.completedAt } : {}),
-            }),
-            parentId,
-          ]
         );
       }
     }
@@ -641,7 +664,193 @@ export class LogisticsOrchestrator {
       [nowIso, orderId]
     );
 
+    // Ensure bidirectional parent fulfillment link even in DB-fallback mode
+    await this.ensureLinkedParentFulfillment(manager, orderId, fulId, extraMeta);
+
     return { fulfillmentId: fulId, created: true };
+  }
+
+  /**
+   * Guarantees a child fulfillment is bidirectionally linked to a matching active fulfillment
+   * on its parent order (`linked_parent_fulfillment_id` <-> `linked_child_fulfillment_id`)
+   * and recomputes the parent order's aggregate `fulfillment_status`.
+   */
+  static async ensureLinkedParentFulfillment(
+    manager: any,
+    childOrderId: string,
+    childFulfillmentId: string,
+    extraMeta: Record<string, any> = {}
+  ): Promise<string | null> {
+    const ordRows = getRows(
+      await manager.query(
+        `SELECT id, store_id, metadata FROM public."order" WHERE id = $1 LIMIT 1`,
+        [childOrderId]
+      )
+    );
+    const childOrder = ordRows[0];
+    if (!childOrder || childOrder.metadata?.type !== "childOrder" || !childOrder.metadata?.parent) {
+      return null;
+    }
+
+    const parentOrderId = String(childOrder.metadata.parent);
+    const childFulRows = getRows(
+      await manager.query(
+        `SELECT id, metadata, tracking_numbers, shipped_at FROM public.fulfillment WHERE id = $1 AND canceled_at IS NULL LIMIT 1`,
+        [childFulfillmentId]
+      )
+    );
+    const childFul = childFulRows[0];
+    if (!childFul) return null;
+
+    let parentFulId: string | null = childFul.metadata?.linked_parent_fulfillment_id || null;
+    if (parentFulId) {
+      const checkParent = getRows(
+        await manager.query(
+          `SELECT id FROM public.fulfillment WHERE id = $1 AND canceled_at IS NULL LIMIT 1`,
+          [parentFulId]
+        )
+      );
+      if (checkParent.length === 0) parentFulId = null;
+    }
+
+    if (!parentFulId) {
+      const existingParent = getRows(
+        await manager.query(
+          `SELECT id FROM public.fulfillment
+           WHERE order_id = $1
+             AND canceled_at IS NULL
+             AND (metadata->>'linked_child_fulfillment_id' = $2 OR metadata->>'linked_child_order_id' = $3)
+           ORDER BY created_at DESC LIMIT 1`,
+          [parentOrderId, childFulfillmentId, childOrderId]
+        )
+      );
+      if (existingParent.length > 0) {
+        parentFulId = existingParent[0].id;
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    if (!parentFulId) {
+      parentFulId = `ful_${crypto.randomBytes(12).toString("hex").toUpperCase()}`;
+      const parentMeta = {
+        ...extraMeta,
+        linked_child_order_id: childOrderId,
+        linked_child_fulfillment_id: childFulfillmentId,
+        linked_store_id: childOrder.store_id || null,
+      };
+      await manager.query(
+        `INSERT INTO public.fulfillment (id, order_id, provider_id, tracking_numbers, data, metadata, shipped_at, no_notification, created_at, updated_at)
+         VALUES ($1, $2, 'custom-fulfillment-manual', $3::jsonb, '{}'::jsonb, $4::jsonb, $5::timestamptz, true, $6::timestamptz, $6::timestamptz)`,
+        [
+          parentFulId,
+          parentOrderId,
+          JSON.stringify(Array.isArray(childFul.tracking_numbers) ? childFul.tracking_numbers : []),
+          JSON.stringify(parentMeta),
+          childFul.shipped_at || null,
+          nowIso,
+        ]
+      );
+
+      // Link matching parent line items proportionally
+      const childItems = getRows(
+        await manager.query(
+          `SELECT fi.quantity, li.variant_id
+           FROM public.fulfillment_item fi
+           JOIN public.line_item li ON li.id = fi.item_id
+           WHERE fi.fulfillment_id = $1`,
+          [childFulfillmentId]
+        )
+      );
+      const parentItems = getRows(
+        await manager.query(
+          `SELECT id, variant_id, quantity, fulfilled_quantity FROM public.line_item WHERE order_id = $1`,
+          [parentOrderId]
+        )
+      );
+      for (const ci of childItems) {
+        const pMatch = parentItems.find(
+          (pi) =>
+            pi.variant_id === ci.variant_id &&
+            Math.max(0, Number(pi.quantity || 0) - Number(pi.fulfilled_quantity || 0)) > 0
+        );
+        if (!pMatch) continue;
+        const remaining = Math.max(0, Number(pMatch.quantity || 0) - Number(pMatch.fulfilled_quantity || 0));
+        const qty = Math.min(Number(ci.quantity || 1), remaining);
+        if (qty > 0) {
+          pMatch.fulfilled_quantity = Number(pMatch.fulfilled_quantity || 0) + qty;
+          await manager.query(
+            `INSERT INTO public.fulfillment_item (fulfillment_id, item_id, quantity) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+            [parentFulId, pMatch.id, qty]
+          );
+          await manager.query(
+            `UPDATE public.line_item SET fulfilled_quantity = LEAST(quantity, COALESCE(fulfilled_quantity, 0) + $1), updated_at = $2::timestamptz WHERE id = $3`,
+            [qty, nowIso, pMatch.id]
+          );
+        }
+      }
+    } else {
+      await manager.query(
+        `UPDATE public.fulfillment
+         SET metadata = COALESCE(metadata, '{}'::jsonb) || $1::jsonb,
+             updated_at = $2::timestamptz
+         WHERE id = $3`,
+        [
+          JSON.stringify({
+            ...extraMeta,
+            linked_child_order_id: childOrderId,
+            linked_child_fulfillment_id: childFulfillmentId,
+            linked_store_id: childOrder.store_id || null,
+          }),
+          nowIso,
+          parentFulId,
+        ]
+      );
+    }
+
+    // Back-link child fulfillment to parent fulfillment
+    await manager.query(
+      `UPDATE public.fulfillment
+       SET metadata = COALESCE(metadata, '{}'::jsonb) || $1::jsonb,
+           updated_at = $2::timestamptz
+       WHERE id = $3`,
+      [
+        JSON.stringify({
+          linked_parent_fulfillment_id: parentFulId,
+          linked_parent_order_id: parentOrderId,
+        }),
+        nowIso,
+        childFulfillmentId,
+      ]
+    );
+
+    // Recompute parent order aggregate fulfillment_status
+    const siblings = getRows(
+      await manager.query(
+        `SELECT id, status, fulfillment_status FROM public."order" WHERE metadata->>'parent' = $1 AND status != 'canceled'`,
+        [parentOrderId]
+      )
+    );
+    if (siblings.length > 0) {
+      const allShipped = siblings.every((s) => s.fulfillment_status === "shipped" || s.status === "completed");
+      const someShipped = siblings.some((s) => s.fulfillment_status === "shipped" || s.fulfillment_status === "partially_shipped" || s.status === "completed");
+      const allFulfilled = siblings.every((s) => ["fulfilled", "shipped"].includes(s.fulfillment_status) || s.status === "completed");
+      const someFulfilled = siblings.some((s) => ["fulfilled", "partially_fulfilled", "shipped", "partially_shipped"].includes(s.fulfillment_status) || s.status === "completed");
+      const nextStatus = allShipped
+        ? "shipped"
+        : someShipped
+        ? "partially_shipped"
+        : allFulfilled
+        ? "fulfilled"
+        : someFulfilled
+        ? "partially_fulfilled"
+        : "not_fulfilled";
+      await manager.query(
+        `UPDATE public."order" SET fulfillment_status = $1, updated_at = $2::timestamptz WHERE id = $3 AND status != 'canceled'`,
+        [nextStatus, nowIso, parentOrderId]
+      );
+    }
+
+    return parentFulId;
   }
 
   static async packOrder(
