@@ -275,14 +275,64 @@ export default function attachNotificationRoutes(router: Router) {
 
   /**
    * GET /admin/gateway/devices
-   * Lists known active edge devices.
+   * Lists known active edge devices merged with persisted telemetry snapshots.
    */
   router.get("/gateway/devices", async (req: MedusaRequest, res: MedusaResponse) => {
     const container: MedusaContainer = req.scope;
     const deviceGatewayService = getDeviceGatewayService(container);
 
-    const devices = deviceGatewayService.getActiveDevices();
+    const devices = await deviceGatewayService.getPersistedDevices();
     res.status(200).json({ devices });
+  });
+
+  /**
+   * GET /admin/gateway/power-events
+   * Lists recent power-source transitions, mains outages, and low/critical battery alerts.
+   */
+  router.get("/gateway/power-events", async (req: MedusaRequest, res: MedusaResponse) => {
+    const container: MedusaContainer = req.scope;
+    const deviceGatewayService = getDeviceGatewayService(container);
+
+    const deviceId = (req.query.device_id || "").toString().trim() || undefined;
+    const limit = Math.min(200, parseInt(req.query.limit as string, 10) || 50);
+    const events = await deviceGatewayService.getPowerEvents(deviceId, limit);
+    res.status(200).json({ count: events.length, events });
+  });
+
+  /**
+   * GET /admin/gateway/inbox
+   * Persistent cloud SMS inbox synchronized from edge gateways.
+   */
+  router.get("/gateway/inbox", async (req: MedusaRequest, res: MedusaResponse) => {
+    const container: MedusaContainer = req.scope;
+    const deviceGatewayService = getDeviceGatewayService(container);
+
+    const deviceId = (req.query.device_id || "").toString().trim() || undefined;
+    const limit = Math.min(250, parseInt(req.query.limit as string, 10) || 100);
+    const messages = await deviceGatewayService.getInboundMessages(deviceId, limit);
+    res.status(200).json({ count: messages.length, messages });
+  });
+
+  /**
+   * POST /admin/gateway/command
+   * Dispatches a signed HMAC remote command (ping, rf_survey, cellular_autodetect, sd_status, gnss_probe, etc.).
+   */
+  router.post("/gateway/command", async (req: MedusaRequest, res: MedusaResponse) => {
+    const container: MedusaContainer = req.scope;
+    const deviceGatewayService = getDeviceGatewayService(container);
+
+    const deviceId = (req.body?.device_id || "all").toString().trim();
+    const action = (req.body?.action || "").toString().trim();
+    const payload = (req.body?.payload && typeof req.body.payload === "object") ? req.body.payload : {};
+    const waitMs = typeof req.body?.wait_for_ack_ms === "number" ? req.body.wait_for_ack_ms : 6000;
+
+    if (!action) {
+      res.status(400).json({ error: "Missing required field 'action'." });
+      return;
+    }
+
+    const result = await deviceGatewayService.sendRemoteCommand(deviceId, action, payload, waitMs);
+    res.status(result.success ? 200 : 500).json(result);
   });
 
   /**
