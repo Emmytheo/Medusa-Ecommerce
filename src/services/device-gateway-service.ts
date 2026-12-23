@@ -788,6 +788,47 @@ function handleSharedInboundEvent(payload: any, logger: any): void {
     handleSharedPowerEvent(payload, logger);
     return;
   }
+  if (payload.event_type === "sms_delivery_report") {
+    const cmdId = payload.command_id;
+    if (!cmdId) return;
+    const code = Number(payload.status_code ?? 0);
+    const delivered = Boolean(payload.delivered || code === 0 || code === 1);
+    const tempPending = !delivered && code >= 0x20 && code <= 0x3f;
+    const reason = delivered
+      ? null
+      : code === 0x22
+      ? "Handset unreachable/off — carrier still retrying (0x22)"
+      : code === 0x42
+      ? "Rejected by carrier/DND (0x42)"
+      : code === 0x43
+      ? "Number not obtainable (0x43)"
+      : code === 0x46
+      ? "Unknown/invalid subscriber number (0x46)"
+      : `Carrier DLR ${tempPending ? "pending/retrying" : "rejected"} (0x${code.toString(16)})`;
+    const nowIso = new Date().toISOString();
+    logger.info(
+      `[DeviceGatewayService] 📬 SMS Delivery Report (+CDS) for ${cmdId} -> ${payload.recipient || "?"}: ${delivered ? "DELIVERED" : reason}`
+    );
+    _sharedClient
+      .from("device_command_logs")
+      .update({
+        status: delivered ? "completed" : tempPending ? "processing" : "failed",
+        response: {
+          state: delivered ? "delivered" : tempPending ? "retrying" : "undelivered",
+          delivered,
+          delivery_status_code: code,
+          recipient: payload.recipient || null,
+          delivered_at: nowIso,
+        },
+        error_message: reason,
+        updated_at: nowIso,
+      })
+      .eq("command_id", cmdId)
+      .then(({ error }) => {
+        if (error) logger.warn(`[DeviceGatewayService] DLR update warning for ${cmdId}: ${error.message}`);
+      });
+    return;
+  }
   const sms = payload.sms;
   if (!sms || (!sms.sender && !sms.body)) return;
 
