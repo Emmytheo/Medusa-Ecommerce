@@ -677,6 +677,7 @@ function handleSharedHeartbeat(payload: any, logger: any): void {
       csq: typeof cell.csq === "number" ? cell.csq : null,
       lte_ip: cell.lte_ip || null,
       iccid: cell.iccid || null,
+      msisdn: cell.msisdn || null,
       active_apn: cell.active_apn || null,
       smsc_active: cell.smsc_active || null,
       power_source: pwr.source || null,

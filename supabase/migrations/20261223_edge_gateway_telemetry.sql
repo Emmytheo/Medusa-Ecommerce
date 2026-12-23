@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS public.gateway_devices (
   csq integer,
   lte_ip text,
   iccid text,
+  msisdn text,
   active_apn text,
   smsc_active text,
   power_source text,
