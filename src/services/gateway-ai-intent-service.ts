@@ -1,3 +1,4 @@
+import { TransactionBaseService } from "@medusajs/medusa";
 import { SupabaseClient } from "@supabase/supabase-js";
 import { Client } from "pg";
 
@@ -21,7 +22,11 @@ export interface AiIntentAnalysis {
   escalate?: boolean;
 }
 
-export class GatewayAiIntentService {
+export class GatewayAiIntentService extends TransactionBaseService {
+  constructor(container?: any) {
+    super(container || {});
+  }
+
   /**
    * Smart guidance on Normal SMS vs Class-0 Flash SMS:
    *  - Class-0 Flash SMS pops up immediately on-screen and is NOT saved in most phone inboxes.
@@ -405,3 +410,5 @@ export class GatewayAiIntentService {
     return analysis;
   }
 }
+
+export default GatewayAiIntentService;

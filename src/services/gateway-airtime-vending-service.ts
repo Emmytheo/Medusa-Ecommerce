@@ -1,3 +1,4 @@
+import { TransactionBaseService } from "@medusajs/medusa";
 import { SupabaseClient } from "@supabase/supabase-js";
 import crypto from "crypto";
 
@@ -35,7 +36,11 @@ function toLocalNgPhone(raw: string): string {
   return digits;
 }
 
-export class GatewayAirtimeVendingService {
+export class GatewayAirtimeVendingService extends TransactionBaseService {
+  constructor(container?: any) {
+    super(container || {});
+  }
+
   /**
    * Parses Nigerian carrier SMS (MTN, Airtel, Glo, 9mobile) for airtime balance,
    * recharge confirmations, and data bundle MB/GB + expiry dates.
@@ -428,3 +433,5 @@ export class GatewayAirtimeVendingService {
     };
   }
 }
+
+export default GatewayAirtimeVendingService;
