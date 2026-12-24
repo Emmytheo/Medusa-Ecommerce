@@ -620,6 +620,9 @@ function handleSharedDeviceEvent(event: any, logger: any): void {
     _sharedClient &&
     (status === "completed" || status === "failed" || status === "auth_failed")
   ) {
+    if (status === "completed" && device_id && (event.action === "send_sms" || result?.state === "sent_to_smsc")) {
+      GatewayAirtimeVendingService.recordOutboundSmsUsage(_sharedClient, String(device_id), 1).catch(() => {});
+    }
     _sharedClient
       .from("device_command_logs")
       .update({
@@ -733,6 +736,31 @@ function handleSharedHeartbeat(payload: any, logger: any): void {
       `[DeviceGatewayService] Error auto-flushing pending commands: ${err.message}`
     );
   });
+
+  // Periodic Scheduled Carrier Balance Poll (catches external recharges even if modem was off or SMS missed)
+  if (_sharedClient && deviceId) {
+    const lastPollCheck = (globalThis as any).__afGwLastPollCheck || ((globalThis as any).__afGwLastPollCheck = new Map<string, number>());
+    const prevCheckMs = lastPollCheck.get(deviceId) || 0;
+    if (Date.now() - prevCheckMs > 30 * 60 * 1000) {
+      lastPollCheck.set(deviceId, Date.now());
+      _sharedClient
+        .from("gateway_sim_subscriptions")
+        .select("auto_balance_poll_hours, last_checked_at")
+        .eq("device_id", deviceId)
+        .maybeSingle()
+        .then(({ data: sub }) => {
+          const pollHours = Number(sub?.auto_balance_poll_hours ?? 12);
+          if (pollHours <= 0) return;
+          const lastChecked = sub?.last_checked_at ? new Date(sub.last_checked_at).getTime() : 0;
+          if (Date.now() - lastChecked >= pollHours * 3600 * 1000) {
+            logger.info(`[DeviceGatewayService] Auto-polling SIM balance for '${deviceId}' (interval=${pollHours}h)`);
+            const svc = new DeviceGatewayService({ logger });
+            svc.sendRemoteCommand(deviceId, "check_sim_balance", { shortcode: "323", keyword: "2" }, 0).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }
+  }
 }
 
 function handleSharedPowerEvent(payload: any, logger: any): void {
@@ -896,13 +924,18 @@ function handleSharedInboundEvent(payload: any, logger: any): void {
       if (error) logger.warn(`[DeviceGatewayService] gateway_inbound_messages upsert warning: ${error.message}`);
       if (!_sharedClient) return;
 
-      // 1. Carrier balance / recharge / data bundle auto-parser
+      // 1. Carrier balance / external recharge / data bundle auto-parser + hardware sync
       GatewayAirtimeVendingService.ingestCarrierBalanceSms(
         _sharedClient,
         String(deviceId),
         senderStr,
         bodyStr,
-        logger
+        logger,
+        undefined,
+        async (devId, airtime, dataMb, expiry) => {
+          const svc = new DeviceGatewayService({ logger });
+          await svc.sendRemoteCommand(devId, "update_sim_balance", { airtime_ngn: airtime, data_mb: dataMb, data_expiry: expiry }, 0);
+        }
       ).catch((e) => logger.warn(`[GatewayVending] carrier parse err: ${e.message}`));
 
       // 2. DeepSeek / Heuristic AI Intent & Support Orchestrator

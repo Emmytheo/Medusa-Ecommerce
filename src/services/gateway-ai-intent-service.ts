@@ -18,7 +18,7 @@ export interface AiIntentAnalysis {
   extracted: Record<string, any>;
   suggested_reply?: string;
   recommend_flash?: boolean;
-  provider: "deepseek" | "heuristic";
+  provider: "deepseek" | "openai_compat" | "heuristic";
   escalate?: boolean;
 }
 
@@ -229,41 +229,147 @@ export class GatewayAiIntentService extends TransactionBaseService {
   }
 
   /**
-   * Calls DeepSeek Chat Completions API (https://api.deepseek.com/chat/completions) for intelligent
-   * intent classification, entity extraction, and concise 1-SMS customer/vendor replies.
+   * Live connection & credit balance test for DeepSeek API (/user/balance + /models)
+   * and OpenAI-Compatible Secondary AI provider (/models).
    */
-  static async analyzeWithDeepSeek(
+  static async testAiProvider(
     supabase: SupabaseClient,
-    sender: string,
-    body: string,
-    contactRole: string = "unknown",
+    provider: "deepseek" | "openai_compat"
+  ): Promise<{
+    ok: boolean;
+    provider: string;
+    configured: boolean;
+    source: "db" | "env" | "none";
+    model?: string;
+    balance?: string | null;
+    latency_ms: number;
+    message: string;
+    details?: Record<string, any>;
+  }> {
+    const t0 = Date.now();
+    const { data: cfg } = await supabase.from("gateway_ai_config").select("*").eq("id", "default").maybeSingle();
+
+    try {
+      if (provider === "deepseek") {
+        const dbKey = String(cfg?.deepseek_api_key || "").trim();
+        const envKey = String(process.env.DEEPSEEK_API_KEY || "").trim();
+        const apiKey = dbKey || envKey;
+        const source: "db" | "env" | "none" = dbKey ? "db" : envKey ? "env" : "none";
+        const baseUrl = String(cfg?.deepseek_base_url || "https://api.deepseek.com").replace(/\/+$/, "");
+        const model = String(cfg?.deepseek_model || "deepseek-chat");
+
+        if (!apiKey) {
+          return {
+            ok: false,
+            provider,
+            configured: false,
+            source: "none",
+            model,
+            latency_ms: Date.now() - t0,
+            message: "No DeepSeek API key configured yet. Paste your sk-... key in the API Hub.",
+          };
+        }
+
+        const balRes = await fetch(`${baseUrl}/user/balance`, {
+          headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
+        });
+        const balJson: any = await balRes.json().catch(() => ({}));
+        const latency_ms = Date.now() - t0;
+
+        if (balRes.ok) {
+          const infos = Array.isArray(balJson?.balance_infos) ? balJson.balance_infos : [];
+          const balanceSummary =
+            infos.length > 0
+              ? infos.map((b: any) => `${b.currency || "USD"} ${b.total_balance ?? "0"}`).join(" / ")
+              : balJson?.is_available
+              ? "Active"
+              : "Check dashboard";
+          return {
+            ok: true,
+            provider,
+            configured: true,
+            source,
+            model,
+            balance: balanceSummary,
+            latency_ms,
+            message: `DeepSeek Connected (${model}) · Balance: ${balanceSummary}`,
+            details: { is_available: balJson?.is_available, balance_infos: infos },
+          };
+        }
+        return {
+          ok: false,
+          provider,
+          configured: true,
+          source,
+          model,
+          latency_ms,
+          message: balJson?.error?.message || `DeepSeek HTTP ${balRes.status}`,
+        };
+      }
+
+      // OpenAI-compatible secondary AI provider (OpenAI / Groq / OpenRouter / Gemini OpenAI-compat)
+      const apiKey = String(cfg?.openai_compat_api_key || "").trim();
+      const baseUrl = String(cfg?.openai_compat_base_url || "https://api.openai.com/v1").replace(/\/+$/, "");
+      const model = String(cfg?.openai_compat_model || "gpt-4o-mini");
+      if (!apiKey) {
+        return {
+          ok: false,
+          provider,
+          configured: false,
+          source: "none",
+          model,
+          latency_ms: Date.now() - t0,
+          message: "No secondary OpenAI-compatible API key configured.",
+        };
+      }
+      const mRes = await fetch(`${baseUrl}/models`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+      });
+      const mJson: any = await mRes.json().catch(() => ({}));
+      const latency_ms = Date.now() - t0;
+      if (mRes.ok) {
+        const count = Array.isArray(mJson?.data) ? mJson.data.length : 0;
+        return {
+          ok: true,
+          provider,
+          configured: true,
+          source: "db",
+          model,
+          latency_ms,
+          message: `Connected (${model}) · ${count} models reachable`,
+        };
+      }
+      return {
+        ok: false,
+        provider,
+        configured: true,
+        source: "db",
+        model,
+        latency_ms,
+        message: mJson?.error?.message || `HTTP ${mRes.status}`,
+      };
+    } catch (e: any) {
+      return {
+        ok: false,
+        provider,
+        configured: true,
+        source: "db",
+        latency_ms: Date.now() - t0,
+        message: e?.message || "Connection test failed",
+      };
+    }
+  }
+
+  private static async callChatCompletionJson(
+    baseUrl: string,
+    apiKey: string,
+    model: string,
+    sysPrompt: string,
+    userPrompt: string,
+    providerTag: "deepseek" | "openai_compat",
+    fallback: AiIntentAnalysis,
     logger?: any
-  ): Promise<AiIntentAnalysis> {
-    const liveContext = await this.lookupAfriomarketsContext(sender, body);
-    const fallback = this.parseHeuristic(sender, body, liveContext);
-
-    // Skip AI billing for carrier SMS / obvious spam / OOB commands
-    if (fallback.intent === "carrier_balance" || fallback.intent === "spam" || fallback.intent === "admin_oob") {
-      return fallback;
-    }
-
-    const { data: cfg } = await supabase
-      .from("gateway_ai_config")
-      .select("*")
-      .eq("id", "default")
-      .maybeSingle();
-
-    const apiKey = (cfg?.deepseek_api_key || process.env.DEEPSEEK_API_KEY || "").trim();
-    if (!apiKey) {
-      return fallback;
-    }
-
-    const baseUrl = (cfg?.deepseek_base_url || "https://api.deepseek.com").replace(/\/+$/, "");
-    const model = cfg?.deepseek_model || "deepseek-chat";
-    const sysPrompt =
-      cfg?.ai_system_prompt ||
-      "You are Afriomarkets SMS Concierge. Reply concisely under 155 characters (1 SMS).";
-
+  ): Promise<AiIntentAnalysis | null> {
     try {
       const res = await fetch(`${baseUrl}/chat/completions`, {
         method: "POST",
@@ -284,22 +390,15 @@ export class GatewayAiIntentService extends TransactionBaseService {
                 `"confidence":0.0-1.0,"summary":"short 1-line summary","extracted":{},` +
                 `"suggested_reply":"concise SMS reply <=155 chars","recommend_flash":false,"escalate":false}`,
             },
-            {
-              role: "user",
-              content: `Sender: ${sender} (role=${contactRole})\nLive Afriomarkets DB context: ${
-                liveContext || "none"
-              }\nInbound SMS: ${body}`,
-            },
+            { role: "user", content: userPrompt },
           ],
         }),
       });
-
       if (!res.ok) {
         const errTxt = await res.text().catch(() => "");
-        logger?.warn?.(`[DeepSeekAI] HTTP ${res.status}: ${errTxt.slice(0, 180)}`);
-        return fallback;
+        logger?.warn?.(`[AI:${providerTag}] HTTP ${res.status}: ${errTxt.slice(0, 160)}`);
+        return null;
       }
-
       const json: any = await res.json();
       const content = json?.choices?.[0]?.message?.content || "";
       const parsed = JSON.parse(content);
@@ -311,12 +410,56 @@ export class GatewayAiIntentService extends TransactionBaseService {
         suggested_reply: parsed.suggested_reply ? String(parsed.suggested_reply).slice(0, 300) : fallback.suggested_reply,
         recommend_flash: Boolean(parsed.recommend_flash),
         escalate: Boolean(parsed.escalate),
-        provider: "deepseek",
+        provider: providerTag,
       };
     } catch (e: any) {
-      logger?.warn?.(`[DeepSeekAI] Fallback to heuristic: ${e?.message}`);
+      logger?.warn?.(`[AI:${providerTag}] Error: ${e?.message}`);
+      return null;
+    }
+  }
+
+  /**
+   * Calls DeepSeek primary -> OpenAI-Compatible secondary failover -> Built-in Heuristic + Live DB Lookup.
+   */
+  static async analyzeWithDeepSeek(
+    supabase: SupabaseClient,
+    sender: string,
+    body: string,
+    contactRole: string = "unknown",
+    logger?: any
+  ): Promise<AiIntentAnalysis> {
+    const liveContext = await this.lookupAfriomarketsContext(sender, body);
+    const fallback = this.parseHeuristic(sender, body, liveContext);
+
+    if (fallback.intent === "carrier_balance" || fallback.intent === "spam" || fallback.intent === "admin_oob") {
       return fallback;
     }
+
+    const { data: cfg } = await supabase.from("gateway_ai_config").select("*").eq("id", "default").maybeSingle();
+    const sysPrompt =
+      cfg?.ai_system_prompt ||
+      "You are Afriomarkets SMS Concierge. Reply concisely under 155 characters (1 SMS).";
+    const userPrompt = `Sender: ${sender} (role=${contactRole})\nLive Afriomarkets DB context: ${liveContext || "none"}\nInbound SMS: ${body}`;
+
+    // 1. Primary: DeepSeek API
+    const dsKey = String(cfg?.deepseek_api_key || process.env.DEEPSEEK_API_KEY || "").trim();
+    if (dsKey) {
+      const dsBase = String(cfg?.deepseek_base_url || "https://api.deepseek.com").replace(/\/+$/, "");
+      const dsModel = String(cfg?.deepseek_model || "deepseek-chat");
+      const r1 = await this.callChatCompletionJson(dsBase, dsKey, dsModel, sysPrompt, userPrompt, "deepseek", fallback, logger);
+      if (r1) return r1;
+    }
+
+    // 2. Secondary Failover: OpenAI-Compatible (OpenAI / Groq / OpenRouter / Gemini OpenAI-compat)
+    const oaiKey = String(cfg?.openai_compat_api_key || "").trim();
+    if (cfg?.openai_compat_enabled && oaiKey) {
+      const oaiBase = String(cfg?.openai_compat_base_url || "https://api.openai.com/v1").replace(/\/+$/, "");
+      const oaiModel = String(cfg?.openai_compat_model || "gpt-4o-mini");
+      const r2 = await this.callChatCompletionJson(oaiBase, oaiKey, oaiModel, sysPrompt, userPrompt, "openai_compat", fallback, logger);
+      if (r2) return r2;
+    }
+
+    return fallback;
   }
 
   /**
@@ -367,10 +510,12 @@ export class GatewayAiIntentService extends TransactionBaseService {
       .eq("id", "default")
       .maybeSingle();
 
+    const minConf = Number(cfg?.ai_confidence_threshold ?? 0.75);
     const isStandardPhone = digits.length >= 10;
     const shouldAutoReply =
       Boolean(cfg?.ai_auto_reply_enabled) &&
       isStandardPhone &&
+      analysis.confidence >= minConf &&
       (contact ? contact.allow_ai_reply !== false : true) &&
       ["order_status", "customer_support", "vendor_onboard", "general"].includes(analysis.intent) &&
       Boolean(analysis.suggested_reply);

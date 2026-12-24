@@ -181,15 +181,17 @@ export default function attachGatewayV2Routes(
     const sb = svc.getSupabaseClient();
     if (!sb) return res.status(500).json({ error: "Supabase not configured" });
 
-    const [subs, logs] = await Promise.all([
+    const [subs, logs, aiRes] = await Promise.all([
       sb.from("gateway_sim_subscriptions").select("*").order("updated_at", { ascending: false }).limit(50),
       sb.from("gateway_topup_logs").select("*").order("created_at", { ascending: false }).limit(60),
+      sb.from("gateway_ai_config").select("flutterwave_secret_key").eq("id", "default").maybeSingle(),
     ]);
+    const fw = GatewayAirtimeVendingService.resolveFlutterwaveKey(aiRes.data);
     res.status(200).json({
       subscriptions: subs.data || [],
       topup_logs: logs.data || [],
-      flutterwave_configured: Boolean(process.env.FW_KEY || process.env.FLUTTERWAVE_SECRET_KEY),
-      flutterwave_mode: (process.env.FW_KEY || "").startsWith("FLWSECK_TEST") ? "sandbox" : process.env.FW_KEY ? "live" : "unconfigured",
+      flutterwave_configured: Boolean(fw.key),
+      flutterwave_mode: fw.mode,
     });
   });
 
@@ -218,6 +220,8 @@ export default function attachGatewayV2Routes(
       "auto_data_biller_code",
       "auto_data_item_code",
       "vending_provider",
+      "auto_balance_poll_hours",
+      "estimated_sms_cost_ngn",
       "alert_emails",
       "alert_phones",
     ];
@@ -253,9 +257,62 @@ export default function attachGatewayV2Routes(
   });
 
   router.get("/gateway/vending/plans", async (req: MedusaRequest, res: MedusaResponse) => {
+    const svc = getDeviceGatewayService(req.scope);
+    const sb = svc.getSupabaseClient() || undefined;
     const carrier = (req.query.carrier || "MTN").toString();
-    const out = await GatewayAirtimeVendingService.listNigerianDataPlans(carrier);
+    const out = await GatewayAirtimeVendingService.listNigerianDataPlans(carrier, sb);
     res.status(200).json(out);
+  });
+
+  router.post("/gateway/subscriptions/:device_id/log-external", async (req: MedusaRequest, res: MedusaResponse) => {
+    const svc = getDeviceGatewayService(req.scope);
+    const sb = svc.getSupabaseClient();
+    if (!sb) return res.status(500).json({ error: "Supabase not configured" });
+
+    const deviceId = req.params.device_id;
+    const b = req.body || {};
+    const msisdn = (b.msisdn || "+2347063075644").toString().trim();
+    const topupType = b.topup_type === "data_bundle" ? "data_bundle" : "airtime";
+    const amountNgn = Number(b.amount_ngn || 0);
+    const dataMb = Number(b.data_mb || 0);
+    if (topupType === "airtime" && amountNgn < 10) {
+      return res.status(400).json({ error: "Provide amount_ngn >= 10 for external airtime recharge." });
+    }
+    if (topupType === "data_bundle" && dataMb <= 0) {
+      return res.status(400).json({ error: "Provide data_mb > 0 for external data bundle." });
+    }
+
+    const result = await GatewayAirtimeVendingService.vendTopup(
+      sb,
+      {
+        device_id: deviceId,
+        msisdn,
+        carrier: b.carrier || "MTN Nigeria",
+        topup_type: topupType,
+        amount_ngn: amountNgn,
+        data_mb: dataMb || undefined,
+        plan_name: b.plan_name || (topupType === "data_bundle" ? `${dataMb} MB External Data` : `External Recharge (${b.source || "Bank/OPay/Voucher"})`),
+        provider: "external_manual",
+        triggered_by: b.source ? `external_${String(b.source).toLowerCase().replace(/[^a-z0-9]+/g, "_")}` : "external_manual",
+        notes: b.notes || `External recharge via ${b.source || "Bank / OPay / Voucher"}`,
+      },
+      console
+    );
+
+    if (result.success) {
+      const { data: sub } = await sb.from("gateway_sim_subscriptions").select("*").eq("device_id", deviceId).maybeSingle();
+      if (sub) {
+        svc
+          .sendRemoteCommand(
+            deviceId,
+            "update_sim_balance",
+            { airtime_ngn: sub.airtime_balance_ngn, data_mb: sub.data_balance_mb, data_expiry: sub.data_expiry_at || "" },
+            0
+          )
+          .catch(() => {});
+      }
+    }
+    res.status(result.success ? 200 : 400).json(result);
   });
 
   router.post("/gateway/vending/topup", async (req: MedusaRequest, res: MedusaResponse) => {
@@ -279,11 +336,14 @@ export default function attachGatewayV2Routes(
         carrier: b.carrier || "MTN Nigeria",
         topup_type: b.topup_type === "data_bundle" ? "data_bundle" : "airtime",
         amount_ngn: amount,
+        data_mb: b.data_mb ? Number(b.data_mb) : undefined,
         biller_code: b.biller_code,
         item_code: b.item_code,
         plan_name: b.plan_name,
         provider: b.provider,
+        try_failover: b.try_failover !== false,
         triggered_by: b.triggered_by || "admin_portal",
+        notes: b.notes,
       },
       console
     );
@@ -761,5 +821,202 @@ export default function attachGatewayV2Routes(
     }
 
     res.status(cmdRes.success ? 200 : 500).json(cmdRes);
+  });
+
+  // =========================================================================
+  // 6. UNIFIED API & INTEGRATIONS MANAGEMENT HUB (AI, VENDING, AIRTIME & SMS)
+  // =========================================================================
+  const maskSecret = (val?: string | null): string => {
+    const s = String(val || "").trim();
+    if (!s) return "";
+    if (s.length <= 8) return "••••";
+    return `${s.slice(0, 4)}••••${s.slice(-4)}`;
+  };
+
+  router.get("/gateway/api-hub", async (req: MedusaRequest, res: MedusaResponse) => {
+    const svc = getDeviceGatewayService(req.scope);
+    const sb = svc.getSupabaseClient();
+    if (!sb) return res.status(500).json({ error: "Supabase not configured" });
+
+    const { data: cfg } = await sb.from("gateway_ai_config").select("*").eq("id", "default").maybeSingle();
+    const c = cfg || {};
+    const fw = GatewayAirtimeVendingService.resolveFlutterwaveKey(c);
+    const dsKey = String(c.deepseek_api_key || process.env.DEEPSEEK_API_KEY || "").trim();
+    const oaiKey = String(c.openai_compat_api_key || "").trim();
+    const vtKey = String(c.vtpass_api_key || process.env.VTPASS_API_KEY || "").trim();
+    const vtPub = String(c.vtpass_public_key || process.env.VTPASS_PUBLIC_KEY || "").trim();
+    const vtSec = String(c.vtpass_secret_key || process.env.VTPASS_SECRET_KEY || "").trim();
+    const rlId = String(c.reloadly_client_id || process.env.RELOADLY_CLIENT_ID || "").trim();
+    const rlSec = String(c.reloadly_client_secret || process.env.RELOADLY_CLIENT_SECRET || "").trim();
+
+    res.status(200).json({
+      ec2_static_ip: process.env.EC2_PUBLIC_IP || "107.22.112.205",
+      provider_health: c.provider_health || {},
+      ai: {
+        deepseek: {
+          configured: Boolean(dsKey),
+          source: c.deepseek_api_key ? "db" : process.env.DEEPSEEK_API_KEY ? "env" : "none",
+          key_preview: maskSecret(dsKey),
+          model: c.deepseek_model || "deepseek-chat",
+          base_url: c.deepseek_base_url || "https://api.deepseek.com",
+        },
+        openai_compat: {
+          enabled: Boolean(c.openai_compat_enabled),
+          configured: Boolean(oaiKey),
+          source: oaiKey ? "db" : "none",
+          key_preview: maskSecret(oaiKey),
+          model: c.openai_compat_model || "gpt-4o-mini",
+          base_url: c.openai_compat_base_url || "https://api.openai.com/v1",
+        },
+        ai_support_enabled: c.ai_support_enabled !== false,
+        ai_auto_reply_enabled: Boolean(c.ai_auto_reply_enabled),
+        ai_confidence_threshold: Number(c.ai_confidence_threshold ?? 0.75),
+        ai_system_prompt: c.ai_system_prompt || "",
+        cost_recovery_ngn_per_sms: Number(c.cost_recovery_ngn_per_sms ?? 10),
+        vendor_premium_sms_enabled: Boolean(c.vendor_premium_sms_enabled),
+        vendor_premium_monthly_ngn: Number(c.vendor_premium_monthly_ngn ?? 5000),
+      },
+      vending: {
+        primary_provider: c.vending_provider || "flutterwave",
+        failover_order: Array.isArray(c.vending_failover_order) ? c.vending_failover_order : ["flutterwave", "vtpass", "reloadly"],
+        flutterwave: {
+          configured: Boolean(fw.key),
+          source: fw.source,
+          mode: fw.mode,
+          key_preview: maskSecret(fw.key),
+        },
+        vtpass: {
+          configured: Boolean(vtKey && (vtSec || vtPub)),
+          source: c.vtpass_api_key ? "db" : process.env.VTPASS_API_KEY ? "env" : "none",
+          mode: c.vtpass_sandbox_mode ? "sandbox" : "live",
+          sandbox_mode: Boolean(c.vtpass_sandbox_mode),
+          api_key_preview: maskSecret(vtKey),
+          public_key_preview: maskSecret(vtPub),
+          secret_key_preview: maskSecret(vtSec),
+        },
+        reloadly: {
+          configured: Boolean(rlId && rlSec),
+          source: c.reloadly_client_id ? "db" : process.env.RELOADLY_CLIENT_ID ? "env" : "none",
+          mode: c.reloadly_sandbox_mode ? "sandbox" : "live",
+          sandbox_mode: Boolean(c.reloadly_sandbox_mode),
+          client_id: rlId,
+          client_secret_preview: maskSecret(rlSec),
+        },
+      },
+      sms_fallback: {
+        termii_configured: Boolean(process.env.TERMII_API_KEY),
+        aws_sns_configured: Boolean(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY),
+        sms_provider_mode: process.env.SMS_PROVIDER || "auto",
+      },
+    });
+  });
+
+  router.post("/gateway/api-hub", async (req: MedusaRequest, res: MedusaResponse) => {
+    const svc = getDeviceGatewayService(req.scope);
+    const sb = svc.getSupabaseClient();
+    if (!sb) return res.status(500).json({ error: "Supabase not configured" });
+
+    const b = req.body || {};
+    const patch: Record<string, any> = { id: "default", updated_at: new Date().toISOString() };
+
+    const plainFields = [
+      "deepseek_model",
+      "deepseek_base_url",
+      "openai_compat_enabled",
+      "openai_compat_base_url",
+      "openai_compat_model",
+      "ai_support_enabled",
+      "ai_auto_reply_enabled",
+      "ai_confidence_threshold",
+      "ai_system_prompt",
+      "vending_provider",
+      "vending_failover_order",
+      "vtpass_sandbox_mode",
+      "reloadly_sandbox_mode",
+      "reloadly_client_id",
+      "cost_recovery_ngn_per_sms",
+      "vendor_premium_sms_enabled",
+      "vendor_premium_monthly_ngn",
+    ];
+    for (const k of plainFields) {
+      if (b[k] !== undefined) patch[k] = b[k];
+    }
+
+    const secretFields = [
+      "deepseek_api_key",
+      "openai_compat_api_key",
+      "flutterwave_secret_key",
+      "vtpass_api_key",
+      "vtpass_public_key",
+      "vtpass_secret_key",
+      "reloadly_client_secret",
+    ];
+    for (const k of secretFields) {
+      if (typeof b[k] === "string" && b[k].trim() && !b[k].includes("••••") && b[k].trim() !== "***") {
+        patch[k] = b[k].trim();
+      }
+    }
+
+    // Explicit key revocation / rotation cleanup
+    if (Array.isArray(b.clear_keys)) {
+      for (const k of b.clear_keys) {
+        if (secretFields.includes(k) || k === "reloadly_client_id") {
+          patch[k] = null;
+        }
+      }
+    }
+
+    const { error } = await sb.from("gateway_ai_config").upsert(patch, { onConflict: "id" });
+    if (error) return res.status(500).json({ error: error.message });
+    res.status(200).json({ success: true });
+  });
+
+  router.post("/gateway/api-hub/test", async (req: MedusaRequest, res: MedusaResponse) => {
+    const svc = getDeviceGatewayService(req.scope);
+    const sb = svc.getSupabaseClient();
+    if (!sb) return res.status(500).json({ error: "Supabase not configured" });
+
+    const provider = String(req.body?.provider || "").trim().toLowerCase();
+    let result: any = null;
+
+    if (provider === "deepseek" || provider === "openai_compat") {
+      result = await GatewayAiIntentService.testAiProvider(sb, provider);
+    } else if (provider === "flutterwave" || provider === "vtpass" || provider === "reloadly") {
+      result = await GatewayAirtimeVendingService.testVendingProvider(sb, provider);
+    } else if (provider === "termii") {
+      const t0 = Date.now();
+      const key = process.env.TERMII_API_KEY || "";
+      if (!key) {
+        result = { ok: false, provider: "termii", configured: false, latency_ms: 0, message: "TERMII_API_KEY not set in backend env." };
+      } else {
+        try {
+          const r = await fetch(`https://v3.api.termii.com/api/get-balance?api_key=${encodeURIComponent(key)}`);
+          const j: any = await r.json().catch(() => ({}));
+          result = {
+            ok: r.ok && j?.balance !== undefined,
+            provider: "termii",
+            configured: true,
+            balance: j?.balance ?? null,
+            currency: j?.currency || "NGN",
+            latency_ms: Date.now() - t0,
+            message: r.ok && j?.balance !== undefined ? `Connected · Balance ${j.currency || "NGN"} ${j.balance}` : j?.message || `HTTP ${r.status}`,
+          };
+        } catch (e: any) {
+          result = { ok: false, provider: "termii", configured: true, latency_ms: Date.now() - t0, message: e?.message || "Termii test failed" };
+        }
+      }
+    } else {
+      return res.status(400).json({ error: "Unsupported provider. Use deepseek, openai_compat, flutterwave, vtpass, reloadly, or termii." });
+    }
+
+    // Persist live health snapshot into gateway_ai_config.provider_health
+    const { data: cur } = await sb.from("gateway_ai_config").select("provider_health").eq("id", "default").maybeSingle();
+    const nextHealth = {
+      ...(cur?.provider_health && typeof cur.provider_health === "object" ? cur.provider_health : {}),
+      [provider]: { ...result, tested_at: new Date().toISOString() },
+    };
+    await sb.from("gateway_ai_config").upsert({ id: "default", provider_health: nextHealth, updated_at: new Date().toISOString() }, { onConflict: "id" });
+
+    res.status(200).json({ success: true, result });
   });
 }
