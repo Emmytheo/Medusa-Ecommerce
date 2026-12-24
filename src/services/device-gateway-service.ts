@@ -621,7 +621,17 @@ function handleSharedDeviceEvent(event: any, logger: any): void {
     (status === "completed" || status === "failed" || status === "auth_failed")
   ) {
     if (status === "completed" && device_id && (event.action === "send_sms" || result?.state === "sent_to_smsc")) {
-      GatewayAirtimeVendingService.recordOutboundSmsUsage(_sharedClient, String(device_id), 1).catch(() => {});
+      _sharedClient
+        .from("device_command_logs")
+        .select("payload")
+        .eq("command_id", command_id)
+        .maybeSingle()
+        .then(({ data: row }) => {
+          const p: any = row?.payload && typeof row.payload === "object" ? row.payload : {};
+          const to = String(p.phone_number || p.to || p.phone || "");
+          const body = String(p.message || p.body || "");
+          GatewayAirtimeVendingService.recordOutboundSmsUsage(_sharedClient!, String(device_id), to, body).catch(() => {});
+        }, () => {});
     }
     _sharedClient
       .from("device_command_logs")
@@ -900,6 +910,12 @@ function handleSharedInboundEvent(payload: any, logger: any): void {
   const senderStr = String(sms.sender || "Unknown");
   const bodyStr = String(sms.body || "");
 
+  const isReplaySync = Boolean(payload.replay_sync);
+  const rawPdu = sms.raw_pdu_hex || null;
+  const smscIso = sms.smsc_timestamp && !Number.isNaN(new Date(sms.smsc_timestamp).getTime())
+    ? new Date(sms.smsc_timestamp).toISOString()
+    : null;
+
   _sharedClient
     .from("gateway_inbound_messages")
     .upsert({
@@ -914,14 +930,16 @@ function handleSharedInboundEvent(payload: any, logger: any): void {
       buffered: Boolean(payload.buffered),
       matched_rules: Array.isArray(rt.matched_rules) ? rt.matched_rules : [],
       extracted: rt.extracted || {},
-      raw_pdu_hex: sms.raw_pdu_hex || null,
+      raw_pdu_hex: rawPdu,
       raw_payload: payload,
+      ...(isReplaySync && smscIso ? { created_at: smscIso } : {}),
     }, { onConflict: "event_id" })
     .select("id")
     .maybeSingle()
     .then(({ data: inserted, error }) => {
       if (error) logger.warn(`[DeviceGatewayService] gateway_inbound_messages upsert warning: ${error.message}`);
       if (!_sharedClient) return;
+      if (isReplaySync) return; // Historical replay -> reconciled chronologically via reconcileSimLedger!
 
       // 1. Carrier balance / external recharge / data bundle auto-parser + hardware sync
       GatewayAirtimeVendingService.ingestCarrierBalanceSms(

@@ -29,6 +29,7 @@ export interface ParsedCarrierBalance {
   carrier?: string;
   is_external_recharge?: boolean;
   carrier_ref?: string;
+  airtime_deducted_ngn?: number;
   usage_warning_pct?: number;
   depleted?: boolean;
 }
@@ -128,9 +129,9 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
       out.carrier = "9mobile Nigeria";
     }
 
-    // 1. Exact Airtime Balance: "New balance: N 100.10", "main account balance is NGN 520.00", "Bal: N250"
+    // 1. Exact Airtime Balance: "New balance: N 100.10", "Main Acct Bal: N94.10", "main account balance is NGN 520.00"
     const balMatch = b.match(
-      /(?:new\s+(?:account\s+)?balance|main\s+(?:account\s+)?bal(?:ance)?|airtime\s+bal(?:ance)?|account\s+bal(?:ance)?|bal(?:ance)?(?:\s+is)?)\s*[:=]?\s*(?:NGN|N|₦)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i
+      /(?:new\s+(?:account\s+)?bal(?:ance)?|main\s+(?:acct\.?|account)?\s*bal(?:ance)?|airtime\s+bal(?:ance)?|account\s+bal(?:ance)?|bal(?:ance)?(?:\s+is)?)\s*[:=]?\s*(?:NGN|N|₦)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i
     );
     if (balMatch && balMatch[1]) {
       const val = parseFloat(balMatch[1].replace(/,/g, ""));
@@ -140,7 +141,7 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
       }
     }
 
-    // 2. External Airtime Recharge / Credit Detection (MTN Topit "Amt: N100.00", OPay, Bank, Voucher, Share & Sell)
+    // 2. External Airtime Recharge / Credit Detection (MTN Topit "Amt: N100.00", MTN N "Recharge of N100.00", OPay, Bank, Voucher, Share & Sell)
     const rechMatch = b.match(
       /(?:recharge(?:d)?\s+(?:of|with)?|top[\s-]?up\s+(?:of)?|credited\s+with|received|amt\s*[:=])\s*(?:NGN|N|₦)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i
     );
@@ -157,7 +158,7 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
       out.carrier_ref = refMatch[1].trim();
     }
 
-    // 3. Data Bundle Depletion / Expiry vs Active Data / External Data Purchase or Gifting
+    // 3. Data Bundle Depletion / Expiry vs Active Data (supports multi-bucket sum!) / External Data Purchase or Gifting
     if (
       /don['’]t have any active data|no active data|data (?:bundle|plan) has expired|exhausted your data|0(?:\.0+)?\s*mb/i.test(
         low
@@ -181,19 +182,26 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
           out.matched = true;
           const planMatch = b.match(/([0-9]+(?:\.[0-9]+)?\s*(?:GB|MB)\s+[a-z0-9\-\s]{2,24}(?:plan|bundle|data|gift)?)/i);
           if (planMatch) out.plan_name = planMatch[1].trim();
+          // If paid from airtime ("for N1,200" / "at N500"), capture airtime cost so balance stays accurate
+          const costMatch = b.match(/(?:for|at)\s*(?:NGN|N|₦)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i);
+          if (costMatch && costMatch[1] && !/gift|received/i.test(low)) {
+            const cVal = parseFloat(costMatch[1].replace(/,/g, ""));
+            if (!Number.isNaN(cVal) && cVal >= 10) out.airtime_deducted_ngn = cVal;
+          }
         }
       } else {
-        const tbMatch = b.match(/([0-9]+(?:\.[0-9]+)?)\s*TB/i);
-        const gbMatch = b.match(/([0-9]+(?:\.[0-9]+)?)\s*GB/i);
-        const mbMatch = b.match(/([0-9]+(?:\.[0-9]+)?)\s*MB/i);
-        if (tbMatch && tbMatch[1]) {
-          out.data_mb = Math.round(parseFloat(tbMatch[1]) * 1024 * 1024 * 100) / 100;
-          out.matched = true;
-        } else if (gbMatch && gbMatch[1]) {
-          out.data_mb = Math.round(parseFloat(gbMatch[1]) * 1024 * 100) / 100;
-          out.matched = true;
-        } else if (mbMatch && mbMatch[1]) {
-          out.data_mb = Math.round(parseFloat(mbMatch[1]) * 100) / 100;
+        // Multi-bucket carrier balance reply (e.g. "Main Data: 1.5GB ... Bonus: 500MB") -> sum all buckets!
+        const allMatches = Array.from(b.matchAll(/([0-9]+(?:\.[0-9]+)?)\s*(TB|GB|MB)\b/gi));
+        if (allMatches.length > 0) {
+          let totalMb = 0;
+          for (const m of allMatches) {
+            const n = parseFloat(m[1]);
+            const u = m[2].toUpperCase();
+            if (!Number.isNaN(n)) {
+              totalMb += u === "TB" ? n * 1024 * 1024 : u === "GB" ? n * 1024 : n;
+            }
+          }
+          out.data_mb = Math.round(totalMb * 100) / 100;
           out.matched = true;
         }
       }
@@ -227,26 +235,46 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
   }
 
   /**
-   * Tracks real-time outbound SMS airtime consumption between carrier balance checks
-   * so the dashboard shows live estimated airtime & runway continuously.
+   * Computes exact billable SMS segments (returns 0 for FREE carrier shortcodes < 7 digits like 323 / 2442 / 312).
+   */
+  static calcSmsSegments(body: string, to?: string): number {
+    const digits = String(to || "").replace(/\D/g, "");
+    if (to && digits.length < 7) return 0; // Carrier shortcodes are free!
+    const text = String(body || "");
+    if (!text.length) return 1;
+    // Detect non-GSM-7 (UCS-2 Unicode e.g. emojis or ₦)
+    const isUcs2 = /[^\x20-\x7E\n\r£¥èéùìòÇØøÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ¤¡ÄÖÑÜ§¿äöñüà]/.test(text);
+    if (isUcs2) return text.length <= 70 ? 1 : Math.ceil(text.length / 67);
+    return text.length <= 160 ? 1 : Math.ceil(text.length / 153);
+  }
+
+  /**
+   * Tracks real-time billable outbound SMS airtime consumption (skips FREE shortcodes like 323/2442)
+   * using exact multi-segment calculation and Nigerian tariff (default ₦6.00/segment).
    */
   static async recordOutboundSmsUsage(
     supabase: SupabaseClient,
     deviceId: string,
-    segments: number = 1
+    segmentsOrTo: number | string = 1,
+    body?: string
   ): Promise<void> {
-    if (!deviceId || segments <= 0) return;
+    if (!deviceId) return;
+    const segments =
+      typeof segmentsOrTo === "string" ? this.calcSmsSegments(body || "", segmentsOrTo) : segmentsOrTo;
+    if (segments <= 0) return; // Free carrier shortcode -> zero deduction!
     try {
       const { data: sub } = await supabase
         .from("gateway_sim_subscriptions")
-        .select("airtime_balance_ngn, estimated_sms_cost_ngn, sms_sent_since_check")
+        .select("airtime_balance_ngn, estimated_sms_cost_ngn, sms_sent_since_check, sms_cost_since_confirm_ngn, last_confirmed_airtime_ngn")
         .eq("device_id", deviceId)
         .maybeSingle();
       if (!sub) return;
-      const costPerSms = Number(sub.estimated_sms_cost_ngn ?? 4);
+      const costPerSms = Number(sub.estimated_sms_cost_ngn ?? 6);
+      const deltaCost = Math.round(costPerSms * segments * 100) / 100;
       const curBal = Number(sub.airtime_balance_ngn ?? 0);
-      const nextBal = Math.max(0, Math.round((curBal - costPerSms * segments) * 100) / 100);
+      const nextBal = Math.max(0, Math.round((curBal - deltaCost) * 100) / 100);
       const nextCount = Number(sub.sms_sent_since_check ?? 0) + segments;
+      const nextCost = Math.round((Number(sub.sms_cost_since_confirm_ngn ?? 0) + deltaCost) * 100) / 100;
       const nowIso = new Date().toISOString();
 
       await supabase
@@ -254,6 +282,8 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
         .update({
           airtime_balance_ngn: curBal > 0 ? nextBal : curBal,
           sms_sent_since_check: nextCount,
+          sms_cost_since_confirm_ngn: nextCost,
+          balance_confidence: sub.last_confirmed_airtime_ngn != null ? "reconciled_ledger" : "estimated",
           updated_at: nowIso,
         })
         .eq("device_id", deviceId);
@@ -269,8 +299,8 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
 
   /**
    * Ingests a carrier or external recharge SMS into gateway_sim_subscriptions + gateway_devices,
-   * automatically logs external recharges (OPay/bank/voucher/Share&Sell/data gift) into
-   * gateway_topup_logs, checks low-balance thresholds, and triggers alerts/auto-topup.
+   * pair-correlates simultaneous MTN Topit + MTN N notifications (NEVER double-counting!),
+   * records verified external top-ups in gateway_topup_logs, and syncs ground truth to hardware.
    */
   static async ingestCarrierBalanceSms(
     supabase: SupabaseClient,
@@ -294,57 +324,61 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
     const prevAirtime = Number(existing?.airtime_balance_ngn ?? 0);
     const prevData = Number(existing?.data_balance_mb ?? 0);
 
-    let nextAirtime = prevAirtime;
-    if (parsed.airtime_ngn !== undefined) {
-      nextAirtime = parsed.airtime_ngn;
-    } else if (parsed.recharged_airtime_ngn !== undefined) {
-      nextAirtime = Math.round((prevAirtime + parsed.recharged_airtime_ngn) * 100) / 100;
-    }
-
-    let nextData = prevData;
-    if (parsed.depleted) {
-      nextData = 0;
-    } else if (parsed.recharged_data_mb !== undefined) {
-      nextData = Math.round((prevData + parsed.recharged_data_mb) * 100) / 100;
-    } else if (parsed.data_mb !== undefined) {
-      nextData = parsed.data_mb;
-    }
-
-    const nextExpiry = parsed.data_expiry || existing?.data_expiry_at || null;
-    const nextPlan = parsed.plan_name || existing?.active_plan_name || null;
-
-    // Detect if this recharge was EXTERNAL (bank app, OPay, PalmPay, USSD, voucher, Share & Sell)
-    // Dedupe against internal API vending calls completed in the last 90 seconds so we never double-log.
+    // Pair-correlate against recent topup logs in a 180-second window (MTN Topit + MTN N arrive ~0-5s apart!)
+    let pairedExistingLog: any = null;
     if (parsed.is_external_recharge && (parsed.recharged_airtime_ngn || parsed.recharged_data_mb)) {
-      const ninetySecAgo = new Date(Date.now() - 90 * 1000).toISOString();
+      const windowAgo = new Date(Date.now() - 180 * 1000).toISOString();
       const { data: recentLogs } = await supabase
         .from("gateway_topup_logs")
-        .select("id, provider, topup_type, amount_ngn, created_at")
+        .select("*")
         .eq("device_id", deviceId)
-        .gte("created_at", ninetySecAgo)
-        .limit(5);
+        .gte("created_at", windowAgo)
+        .order("created_at", { ascending: false })
+        .limit(8);
 
       const isData = Boolean(parsed.recharged_data_mb && !parsed.recharged_airtime_ngn);
       const targetType = isData ? "data_bundle" : "airtime";
-      const isDuplicateInternal = (recentLogs || []).some((l: any) => {
-        if (l.provider === "external_sms") {
-          return l.topup_type === targetType && Math.abs(Number(l.amount_ngn || 0) - Number(parsed.recharged_airtime_ngn || 0)) < 5;
+      pairedExistingLog = (recentLogs || []).find((l: any) => {
+        if (l.topup_type !== targetType) return false;
+        if (targetType === "airtime" && parsed.recharged_airtime_ngn) {
+          return Math.abs(Number(l.amount_ngn || 0) - parsed.recharged_airtime_ngn) < 5;
         }
-        if (parsed.recharged_airtime_ngn && l.topup_type === "airtime" && Math.abs(Number(l.amount_ngn) - parsed.recharged_airtime_ngn) < 5) {
-          return true;
-        }
-        if (parsed.recharged_data_mb && l.topup_type === "data_bundle") return true;
-        return false;
+        return true;
       });
 
-      if (!isDuplicateInternal) {
+      if (pairedExistingLog) {
+        // Enrich the paired log with carrier_ref (from MTN Topit) and/or exact new_balance_after (from MTN N)
+        const nextPayload = {
+          ...(pairedExistingLog.response_payload || {}),
+          paired_sender: sender,
+          ...(parsed.airtime_ngn !== undefined ? { new_balance_after: parsed.airtime_ngn } : {}),
+          ...(parsed.carrier_ref ? { carrier_ref: parsed.carrier_ref } : {}),
+          paired_raw_sms: body.slice(0, 300),
+        };
+        const nextRef =
+          parsed.carrier_ref && String(pairedExistingLog.provider_ref || "").startsWith("ext-sms-")
+            ? parsed.carrier_ref
+            : pairedExistingLog.provider_ref;
+        const nextPlanLabel =
+          parsed.airtime_ngn !== undefined && targetType === "airtime"
+            ? `External Airtime Recharge (Bal → ₦${parsed.airtime_ngn.toFixed(2)})`
+            : pairedExistingLog.plan_name;
+        await supabase
+          .from("gateway_topup_logs")
+          .update({ provider_ref: nextRef, plan_name: nextPlanLabel, response_payload: nextPayload })
+          .eq("id", pairedExistingLog.id);
+      } else {
         await supabase.from("gateway_topup_logs").insert({
           device_id: deviceId,
           msisdn: existing?.msisdn || "+2347063075644",
           carrier: parsed.carrier || existing?.carrier || "MTN Nigeria",
-          topup_type: isData ? "data_bundle" : "airtime",
+          topup_type: targetType,
           amount_ngn: parsed.recharged_airtime_ngn || 0,
-          plan_name: isData ? parsed.plan_name || `${parsed.recharged_data_mb} MB External Data` : "External Airtime Recharge",
+          plan_name: isData
+            ? parsed.plan_name || `${parsed.recharged_data_mb} MB External Data`
+            : parsed.airtime_ngn !== undefined
+            ? `External Airtime Recharge (Bal → ₦${parsed.airtime_ngn.toFixed(2)})`
+            : "External Airtime Recharge",
           provider: "external_sms",
           provider_ref: parsed.carrier_ref || `ext-sms-${Date.now()}`,
           status: "completed",
@@ -353,14 +387,39 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
             detected_from_sender: sender,
             recharged_airtime_ngn: parsed.recharged_airtime_ngn || null,
             recharged_data_mb: parsed.recharged_data_mb || null,
+            new_balance_after: parsed.airtime_ngn ?? null,
+            carrier_ref: parsed.carrier_ref || null,
             raw_sms: body.slice(0, 400),
           },
         });
         logger?.info?.(
-          `[GatewayVending] Auto-detected EXTERNAL recharge on ${deviceId}: airtime=${parsed.recharged_airtime_ngn || 0} NGN, data=${parsed.recharged_data_mb || 0} MB (sender=${sender})`
+          `[GatewayVending] Auto-detected EXTERNAL recharge on ${deviceId}: airtime=${parsed.recharged_airtime_ngn || 0} NGN, new_bal=${parsed.airtime_ngn ?? "?"}, data=${parsed.recharged_data_mb || 0} MB (sender=${sender})`
         );
       }
     }
+
+    let nextAirtime = prevAirtime;
+    if (parsed.airtime_ngn !== undefined) {
+      // Exact authoritative carrier balance ALWAYS wins!
+      nextAirtime = parsed.airtime_ngn;
+    } else if (parsed.recharged_airtime_ngn !== undefined && !pairedExistingLog) {
+      // Only add delta when NOT paired with an already-counted MTN N / API top-up!
+      nextAirtime = Math.round((prevAirtime + parsed.recharged_airtime_ngn) * 100) / 100;
+    } else if (parsed.airtime_deducted_ngn && !pairedExistingLog) {
+      nextAirtime = Math.max(0, Math.round((prevAirtime - parsed.airtime_deducted_ngn) * 100) / 100);
+    }
+
+    let nextData = prevData;
+    if (parsed.depleted) {
+      nextData = 0;
+    } else if (parsed.recharged_data_mb !== undefined && !pairedExistingLog) {
+      nextData = Math.round((prevData + parsed.recharged_data_mb) * 100) / 100;
+    } else if (parsed.data_mb !== undefined && !pairedExistingLog) {
+      nextData = parsed.data_mb;
+    }
+
+    const nextExpiry = parsed.data_expiry || existing?.data_expiry_at || null;
+    const nextPlan = parsed.plan_name || existing?.active_plan_name || null;
 
     const subPatch: Record<string, any> = {
       device_id: deviceId,
@@ -371,10 +430,18 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
       data_expiry_at: nextExpiry,
       active_plan_name: nextPlan,
       last_checked_at: nowIso,
-      sms_sent_since_check: 0,
       raw_carrier_sms: body.slice(0, 600),
       updated_at: nowIso,
     };
+    if (parsed.airtime_ngn !== undefined) {
+      subPatch.last_confirmed_airtime_ngn = parsed.airtime_ngn;
+      subPatch.last_confirmed_airtime_at = nowIso;
+      subPatch.last_confirmed_source = sender;
+      subPatch.balance_confidence = "carrier_verified";
+      subPatch.sms_sent_since_check = 0;
+      subPatch.sms_cost_since_confirm_ngn = 0;
+      subPatch.recharges_since_confirm_ngn = 0;
+    }
     if (parsed.is_external_recharge) {
       subPatch.last_external_recharge_at = nowIso;
       if (parsed.recharged_airtime_ngn) subPatch.last_external_recharge_ngn = parsed.recharged_airtime_ngn;
@@ -395,7 +462,6 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
       })
       .eq("device_id", deviceId);
 
-    // Sync exact parsed balance down to hardware node so Local UI reflects external recharges too!
     if (syncHardwareCallback) {
       await syncHardwareCallback(deviceId, nextAirtime, nextData, nextExpiry || "").catch(() => {});
     }
@@ -946,6 +1012,298 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
       error: errMsg || undefined,
       provider_used: finalProvider,
       failover_attempts: failoverAttempts.length > 0 ? failoverAttempts : undefined,
+    };
+  }
+
+  /**
+   * Authoritative Full-History Ledger Reconciler:
+   *  1) Replays all real (non-simulated) carrier SMS chronologically by true SMSC timestamp.
+   *  2) Pair-correlates simultaneous MTN Topit + MTN N recharge notifications into ONE audit row.
+   *  3) Anchors airtime to the latest carrier-confirmed balance (e.g. MTN N "New balance: N 100.10").
+   *  4) Adds any post-anchor recharges and subtracts exact billable outbound SMS segments
+   *     (merging cloud command logs + hardware local sent history, ignoring FREE shortcodes like 323).
+   *  5) Reconciles data bundle balance & expiry from the latest 323/131/carrier data SMS.
+   */
+  static async reconcileSimLedger(
+    supabase: SupabaseClient,
+    deviceId: string,
+    localSentHistory: Array<{ cid?: string; to: string; len?: number; ts?: string; st?: string }> = []
+  ): Promise<{
+    device_id: string;
+    last_confirmed_airtime_ngn: number | null;
+    last_confirmed_airtime_at: string | null;
+    last_confirmed_source: string | null;
+    recharges_since_confirm_ngn: number;
+    billable_sms_segments_since_confirm: number;
+    sms_cost_since_confirm_ngn: number;
+    tariff_ngn_per_segment: number;
+    reconciled_airtime_ngn: number;
+    data_balance_mb: number;
+    data_expiry_at: string | null;
+    balance_confidence: string;
+    external_recharges_backfilled: number;
+  }> {
+    const [subRes, inbRes, topRes, cmdRes] = await Promise.all([
+      supabase.from("gateway_sim_subscriptions").select("*").eq("device_id", deviceId).maybeSingle(),
+      supabase
+        .from("gateway_inbound_messages")
+        .select("*")
+        .eq("device_id", deviceId)
+        .neq("raw_pdu_hex", "SIMULATED_PIPELINE_TEST")
+        .order("created_at", { ascending: true })
+        .limit(400),
+      supabase
+        .from("gateway_topup_logs")
+        .select("*")
+        .eq("device_id", deviceId)
+        .eq("status", "completed")
+        .order("created_at", { ascending: true })
+        .limit(200),
+      supabase
+        .from("device_command_logs")
+        .select("command_id, action, status, payload, created_at")
+        .eq("device_id", deviceId)
+        .eq("action", "send_sms")
+        .eq("status", "completed")
+        .order("created_at", { ascending: true })
+        .limit(500),
+    ]);
+
+    const sub = subRes.data || {};
+    const tariff = Number(sub.estimated_sms_cost_ngn ?? 6);
+    const parseMsgMs = (m: any): number => {
+      const ts = m.smsc_timestamp || m.created_at;
+      const t = ts ? new Date(ts).getTime() : 0;
+      return Number.isNaN(t) ? new Date(m.created_at).getTime() : t;
+    };
+
+    const inbound = (inbRes.data || [])
+      .filter((m: any) => m.raw_pdu_hex !== "SIMULATED_PIPELINE_TEST")
+      .sort((a: any, b: any) => parseMsgMs(a) - parseMsgMs(b));
+
+    // Group & parse all carrier SMS chronologically
+    const parsedEvents: Array<{
+      ms: number;
+      iso: string;
+      sender: string;
+      body: string;
+      parsed: ParsedCarrierBalance;
+    }> = [];
+    for (const m of inbound) {
+      const p = this.parseCarrierSms(m.sender, m.body);
+      if (!p.matched) continue;
+      const ms = parseMsgMs(m);
+      parsedEvents.push({ ms, iso: new Date(ms).toISOString(), sender: m.sender, body: m.body, parsed: p });
+    }
+
+    // Backfill pair-correlated external top-ups into gateway_topup_logs if missing
+    const existingLogs = topRes.data || [];
+    let backfilled = 0;
+    const processedRecharges: Array<{ ms: number; amount: number; type: string; ref?: string; newBal?: number; sender: string; body: string; dataMb?: number; plan?: string }> = [];
+
+    for (const ev of parsedEvents) {
+      if (!ev.parsed.is_external_recharge) continue;
+      const amt = ev.parsed.recharged_airtime_ngn || 0;
+      const dataMb = ev.parsed.recharged_data_mb || 0;
+      const type = dataMb && !amt ? "data_bundle" : "airtime";
+      const pair = processedRecharges.find(
+        (x) => x.type === type && Math.abs(x.ms - ev.ms) <= 180000 && (type === "data_bundle" || Math.abs(x.amount - amt) < 5)
+      );
+      if (pair) {
+        if (ev.parsed.carrier_ref && !pair.ref) pair.ref = ev.parsed.carrier_ref;
+        if (ev.parsed.airtime_ngn !== undefined) pair.newBal = ev.parsed.airtime_ngn;
+      } else {
+        processedRecharges.push({
+          ms: ev.ms,
+          amount: amt,
+          type,
+          ref: ev.parsed.carrier_ref,
+          newBal: ev.parsed.airtime_ngn,
+          sender: ev.sender,
+          body: ev.body,
+          dataMb,
+          plan: ev.parsed.plan_name,
+        });
+      }
+    }
+
+    for (const r of processedRecharges) {
+      const alreadyInDb = existingLogs.some((l: any) => {
+        if (r.ref && l.provider_ref === r.ref) return true;
+        const lMs = new Date(l.created_at).getTime();
+        return l.topup_type === r.type && Math.abs(lMs - r.ms) <= 600000 && Math.abs(Number(l.amount_ngn || 0) - r.amount) < 5;
+      });
+      if (!alreadyInDb && (r.amount >= 10 || (r.dataMb && r.dataMb > 0))) {
+        await supabase.from("gateway_topup_logs").insert({
+          device_id: deviceId,
+          msisdn: sub.msisdn || "+2347063075644",
+          carrier: sub.carrier || "MTN Nigeria",
+          topup_type: r.type,
+          amount_ngn: r.amount,
+          plan_name:
+            r.type === "data_bundle"
+              ? r.plan || `${r.dataMb} MB External Data`
+              : r.newBal !== undefined
+              ? `External Airtime Recharge (Bal → ₦${r.newBal.toFixed(2)})`
+              : "External Airtime Recharge",
+          provider: "external_sms",
+          provider_ref: r.ref || `ext-rec-${r.ms}`,
+          status: "completed",
+          triggered_by: "external_recharge_reconciled",
+          response_payload: {
+            sender: r.sender,
+            new_balance_after: r.newBal ?? null,
+            carrier_ref: r.ref || null,
+            raw_sms: r.body.slice(0, 350),
+          },
+          created_at: new Date(r.ms).toISOString(),
+        });
+        backfilled++;
+      }
+    }
+
+    // 1. Find latest authoritative carrier-confirmed airtime balance
+    let anchorBal: number | null = null;
+    let anchorMs = 0;
+    let anchorIso: string | null = null;
+    let anchorSource: string | null = null;
+
+    for (const ev of parsedEvents) {
+      if (ev.parsed.airtime_ngn !== undefined) {
+        anchorBal = ev.parsed.airtime_ngn;
+        anchorMs = ev.ms;
+        anchorIso = ev.iso;
+        anchorSource = ev.sender;
+      }
+    }
+
+    // 2. Sum verified airtime recharges strictly AFTER anchor (+180s buffer so the anchor's own pair isn't added again!)
+    let rechargesSince = 0;
+    for (const r of processedRecharges) {
+      if (r.type === "airtime" && r.ms > anchorMs + 180000) {
+        rechargesSince += r.amount;
+      }
+    }
+    for (const l of existingLogs) {
+      if (l.topup_type === "airtime" && l.provider !== "external_sms") {
+        const lMs = new Date(l.created_at).getTime();
+        if (lMs > anchorMs + 180000) rechargesSince += Number(l.amount_ngn || 0);
+      }
+    }
+
+    // 3. Merge cloud completed send_sms + hardware localSentHistory (deduped by command_id) strictly AFTER anchorMs
+    const seenCmdIds = new Set<string>();
+    const billableSent: Array<{ ms: number; segs: number }> = [];
+
+    for (const c of cmdRes.data || []) {
+      const cid = String(c.command_id || "");
+      if (cid) seenCmdIds.add(cid);
+      const ms = new Date(c.created_at).getTime();
+      if (ms <= anchorMs) continue;
+      const p: any = typeof c.payload === "string" ? JSON.parse(c.payload || "{}") : c.payload || {};
+      const to = String(p.phone_number || p.to || p.phone || "");
+      const body = String(p.message || p.body || "");
+      const segs = this.calcSmsSegments(body, to);
+      if (segs > 0) billableSent.push({ ms, segs });
+    }
+
+    for (const ls of localSentHistory || []) {
+      const cid = String(ls.cid || "");
+      if (cid && seenCmdIds.has(cid)) continue;
+      if (cid) seenCmdIds.add(cid);
+      const ms = ls.ts ? new Date(ls.ts).getTime() : 0;
+      if (ms <= anchorMs) continue;
+      const digits = String(ls.to || "").replace(/\D/g, "");
+      if (digits.length < 7) continue; // FREE carrier shortcode!
+      const len = Number(ls.len || 10);
+      const segs = len <= 160 ? 1 : Math.ceil(len / 153);
+      billableSent.push({ ms, segs });
+    }
+
+    const totalSegsSince = billableSent.reduce((acc, x) => acc + x.segs, 0);
+    const smsCostSince = Math.round(totalSegsSince * tariff * 100) / 100;
+
+    // 4. Compute exact reconciled airtime balance
+    const baseBal = anchorBal !== null ? anchorBal : Number(sub.airtime_balance_ngn ?? 0);
+    const reconciledAirtime = Math.max(0, Math.round((baseBal + rechargesSince - smsCostSince) * 100) / 100);
+    const confidence =
+      anchorBal !== null
+        ? totalSegsSince === 0 && rechargesSince === 0
+          ? "carrier_verified"
+          : "reconciled_ledger"
+        : "estimated";
+
+    // 5. Reconcile Data Balance from latest carrier data SMS
+    let dataMb = Number(sub.data_balance_mb ?? 0);
+    let dataExpiry: string | null = sub.data_expiry_at || null;
+    let lastRawCarrier: string | null = sub.raw_carrier_sms || null;
+    let lastCarrierAt: string | null = sub.last_checked_at || null;
+    for (const ev of parsedEvents) {
+      if (ev.parsed.depleted) {
+        dataMb = 0;
+        dataExpiry = null;
+        lastRawCarrier = ev.body.slice(0, 600);
+        lastCarrierAt = ev.iso;
+      } else if (ev.parsed.data_mb !== undefined) {
+        dataMb = ev.parsed.data_mb;
+        if (ev.parsed.data_expiry) dataExpiry = ev.parsed.data_expiry;
+        lastRawCarrier = ev.body.slice(0, 600);
+        lastCarrierAt = ev.iso;
+      }
+    }
+
+    const latestExt = processedRecharges.length > 0 ? processedRecharges[processedRecharges.length - 1] : null;
+    const nowIso = new Date().toISOString();
+
+    await supabase.from("gateway_sim_subscriptions").upsert(
+      {
+        device_id: deviceId,
+        msisdn: sub.msisdn || "+2347063075644",
+        carrier: sub.carrier || "MTN Nigeria",
+        airtime_balance_ngn: reconciledAirtime,
+        data_balance_mb: dataMb,
+        data_expiry_at: dataExpiry,
+        last_confirmed_airtime_ngn: anchorBal,
+        last_confirmed_airtime_at: anchorIso,
+        last_confirmed_source: anchorSource,
+        balance_confidence: confidence,
+        sms_sent_since_check: totalSegsSince,
+        sms_cost_since_confirm_ngn: smsCostSince,
+        recharges_since_confirm_ngn: rechargesSince,
+        estimated_sms_cost_ngn: tariff,
+        last_external_recharge_at: latestExt ? new Date(latestExt.ms).toISOString() : sub.last_external_recharge_at || null,
+        last_external_recharge_ngn: latestExt ? latestExt.amount : sub.last_external_recharge_ngn || 0,
+        last_checked_at: lastCarrierAt || nowIso,
+        raw_carrier_sms: lastRawCarrier,
+        updated_at: nowIso,
+      },
+      { onConflict: "device_id" }
+    );
+
+    await supabase
+      .from("gateway_devices")
+      .update({
+        airtime_balance_ngn: reconciledAirtime,
+        data_balance_mb: dataMb,
+        data_expiry_at: dataExpiry,
+        updated_at: nowIso,
+      })
+      .eq("device_id", deviceId);
+
+    return {
+      device_id: deviceId,
+      last_confirmed_airtime_ngn: anchorBal,
+      last_confirmed_airtime_at: anchorIso,
+      last_confirmed_source: anchorSource,
+      recharges_since_confirm_ngn: rechargesSince,
+      billable_sms_segments_since_confirm: totalSegsSince,
+      sms_cost_since_confirm_ngn: smsCostSince,
+      tariff_ngn_per_segment: tariff,
+      reconciled_airtime_ngn: reconciledAirtime,
+      data_balance_mb: dataMb,
+      data_expiry_at: dataExpiry,
+      balance_confidence: confidence,
+      external_recharges_backfilled: backfilled,
     };
   }
 }

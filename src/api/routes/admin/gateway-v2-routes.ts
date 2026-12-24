@@ -360,6 +360,54 @@ export default function attachGatewayV2Routes(
     res.status(result.success ? 200 : 500).json(result);
   });
 
+  router.post("/gateway/subscriptions/:device_id/reconcile", async (req: MedusaRequest, res: MedusaResponse) => {
+    const svc = getDeviceGatewayService(req.scope);
+    const sb = svc.getSupabaseClient();
+    if (!sb) return res.status(500).json({ error: "Supabase not configured" });
+
+    const deviceId = req.params.device_id || "af_gateway_1";
+    let localSent: any[] = [];
+
+    // 1. Pull any missed real inbox SMS (e.g. MTN N flash) + local sent history from hardware first
+    if (req.body?.skip_hardware_sync !== true) {
+      const syncCmd = await svc.sendRemoteCommand(deviceId, "sync_inbox_to_cloud", {}, 10000).catch(() => null);
+      if (syncCmd?.success && Array.isArray((syncCmd as any).result?.local_sent)) {
+        localSent = (syncCmd as any).result.local_sent;
+      }
+      await new Promise((r) => setTimeout(r, 1800));
+    }
+
+    // 2. Run authoritative chronological ledger reconciliation (pair-correlated + exact SMS segment cost)
+    const report = await GatewayAirtimeVendingService.reconcileSimLedger(sb, deviceId, localSent);
+
+    // 3. Push reconciled ground truth back down to hardware node
+    await svc
+      .sendRemoteCommand(
+        deviceId,
+        "update_sim_balance",
+        {
+          airtime_ngn: report.reconciled_airtime_ngn,
+          data_mb: report.data_balance_mb,
+          data_expiry: report.data_expiry_at || "",
+        },
+        6000
+      )
+      .catch(() => {});
+
+    res.status(200).json({ success: true, report });
+  });
+
+  router.post("/gateway/subscriptions/:device_id/purge-simulated", async (req: MedusaRequest, res: MedusaResponse) => {
+    const svc = getDeviceGatewayService(req.scope);
+    const sb = svc.getSupabaseClient();
+    if (!sb) return res.status(500).json({ error: "Supabase not configured" });
+
+    const deviceId = req.params.device_id || "af_gateway_1";
+    const hwRes = await svc.sendRemoteCommand(deviceId, "purge_simulated_sms", {}, 8000).catch(() => null);
+    await sb.from("gateway_inbound_messages").delete().eq("device_id", deviceId).eq("raw_pdu_hex", "SIMULATED_PIPELINE_TEST");
+    res.status(200).json({ success: true, hardware: hwRes });
+  });
+
   // =========================================================================
   // 2. MANAGED PHONEBOOK & RBAC CONTACT STORE (CLOUD <-> HARDWARE SYNC)
   // =========================================================================
