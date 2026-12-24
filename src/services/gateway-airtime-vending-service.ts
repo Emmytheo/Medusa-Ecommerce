@@ -318,8 +318,12 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
         .gte("created_at", ninetySecAgo)
         .limit(5);
 
+      const isData = Boolean(parsed.recharged_data_mb && !parsed.recharged_airtime_ngn);
+      const targetType = isData ? "data_bundle" : "airtime";
       const isDuplicateInternal = (recentLogs || []).some((l: any) => {
-        if (l.provider === "external_sms") return true;
+        if (l.provider === "external_sms") {
+          return l.topup_type === targetType && Math.abs(Number(l.amount_ngn || 0) - Number(parsed.recharged_airtime_ngn || 0)) < 5;
+        }
         if (parsed.recharged_airtime_ngn && l.topup_type === "airtime" && Math.abs(Number(l.amount_ngn) - parsed.recharged_airtime_ngn) < 5) {
           return true;
         }
@@ -328,7 +332,6 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
       });
 
       if (!isDuplicateInternal) {
-        const isData = Boolean(parsed.recharged_data_mb && !parsed.recharged_airtime_ngn);
         await supabase.from("gateway_topup_logs").insert({
           device_id: deviceId,
           msisdn: existing?.msisdn || "+2347063075644",
