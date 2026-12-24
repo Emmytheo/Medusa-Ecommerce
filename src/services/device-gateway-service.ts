@@ -757,8 +757,7 @@ function handleSharedHeartbeat(payload: any, logger: any): void {
             const svc = new DeviceGatewayService({ logger });
             svc.sendRemoteCommand(deviceId, "check_sim_balance", { shortcode: "323", keyword: "2" }, 0).catch(() => {});
           }
-        })
-        .catch(() => {});
+        }, () => {});
     }
   }
 }
