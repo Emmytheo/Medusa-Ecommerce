@@ -4,6 +4,7 @@ import AwsSnsService from "../../../services/aws-sns-service";
 import TermiiService from "../../../services/termii-service";
 import EmailService from "../../../services/email-service";
 import DeviceGatewayService from "../../../services/device-gateway-service";
+import attachGatewayV2Routes, { requireGatewaySuperAdmin } from "./gateway-v2-routes";
 
 export default function attachNotificationRoutes(router: Router) {
   const resolveOrInstantiate = <T>(
@@ -207,6 +208,9 @@ export default function attachNotificationRoutes(router: Router) {
    */
   router.post("/otp", handleOtpRequest);
 
+  // Strict Super-Admin RBAC protection on all /admin/gateway/* fleet & SMS control routes
+  router.use("/gateway", requireGatewaySuperAdmin);
+
   /**
    * POST /admin/gateway/sms
    * Explicitly dispatches an SMS command through the Android Cellular Edge Gateway.
@@ -216,10 +220,17 @@ export default function attachNotificationRoutes(router: Router) {
     const deviceGatewayService = getDeviceGatewayService(container);
 
     const to = (req.body?.to || req.body?.phone || req.body?.phone_number || "").toString().trim();
-    const message = (req.body?.message || "").toString();
+    const message = (req.body?.message || req.body?.body || "").toString();
     const simSlot = typeof req.body?.sim_slot === "number" ? req.body.sim_slot : 0;
     const deviceId = (req.body?.device_id || "all").toString().trim();
-    const metadata = req.body?.metadata || {};
+    const metadata = {
+      ...(req.body?.metadata || {}),
+      ...(req.body?.flash !== undefined || req.body?.flash_class0 !== undefined
+        ? { flash: Boolean(req.body?.flash || req.body?.flash_class0) }
+        : {}),
+      ...(req.body?.delivery_report !== undefined ? { delivery_report: Boolean(req.body?.delivery_report) } : {}),
+      ...(req.body?.priority ? { priority: req.body.priority } : {}),
+    };
     const waitForAckMs = typeof req.body?.wait_for_ack_ms === "number" ? req.body.wait_for_ack_ms : 0;
 
     if (!to || !message) {
@@ -391,4 +402,7 @@ export default function attachNotificationRoutes(router: Router) {
       res.status(500).json({ message: "Error sending email: " + err.message });
     }
   });
+
+  // Attach CellBridge v2.0 Enterprise Gateway APIs (Airtime/Data Vending, Contacts RBAC, Bulk/Flash, DeepSeek AI, Cloud OTA)
+  attachGatewayV2Routes(router, getDeviceGatewayService);
 }

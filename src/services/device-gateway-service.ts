@@ -3,6 +3,8 @@ import { Logger } from "winston";
 import { Service } from "typedi";
 import { createClient, SupabaseClient, RealtimeChannel } from "@supabase/supabase-js";
 import crypto from "crypto";
+import { GatewayAirtimeVendingService } from "./gateway-airtime-vending-service";
+import { GatewayAiIntentService } from "./gateway-ai-intent-service";
 
 export interface SendGatewaySmsResult {
   success: boolean;
@@ -663,6 +665,10 @@ function handleSharedHeartbeat(payload: any, logger: any): void {
       uptime_s: typeof m.uptime_s === "number" ? m.uptime_s : 0,
       wan_state: wan.state || null,
       active_wan: wan.active || null,
+      wan_mode: wan.wan_mode || "auto",
+      softap_mode: wan.softap_mode || "on_wifi_loss",
+      fallback_aps: Array.isArray(wan.fallback_aps) ? wan.fallback_aps : [],
+      cellular_sync_active: Boolean(wan.cellular_sync_active),
       wifi_ssid: wan.wifi_ssid || null,
       wifi_ip: wan.wifi_ip || null,
       wifi_rssi_dbm: typeof wan.wifi_rssi_dbm === "number" ? wan.wifi_rssi_dbm : null,
@@ -680,6 +686,12 @@ function handleSharedHeartbeat(payload: any, logger: any): void {
       msisdn: cell.msisdn || null,
       active_apn: cell.active_apn || null,
       smsc_active: cell.smsc_active || null,
+      ...(typeof cell.sim_airtime_ngn === "number" ? { airtime_balance_ngn: cell.sim_airtime_ngn } : {}),
+      ...(typeof cell.sim_data_mb === "number" ? { data_balance_mb: cell.sim_data_mb } : {}),
+      ...(cell.sim_data_expiry ? { data_expiry_at: cell.sim_data_expiry } : {}),
+      contacts_count: typeof m.safety?.contacts_count === "number" ? m.safety.contacts_count : 0,
+      ota_slot: m.safety?.ota_slot || null,
+      default_pass_warning: Boolean(m.safety?.default_pass_warning),
       power_source: pwr.source || null,
       power_state: pwr.state || pwr.source || null,
       vbat_mv: typeof pwr.vbat_mv === "number" ? pwr.vbat_mv : null,
@@ -829,21 +841,45 @@ function handleSharedInboundEvent(payload: any, logger: any): void {
       });
     return;
   }
+  if (payload.event_type === "security_alert") {
+    logger.error(
+      `[DeviceGatewayService] 🚨 SECURITY ALERT from '${payload.device_id}': ${payload.reason} (sender=${payload.sender})`
+    );
+    _sharedClient
+      .from("gateway_sms_conversations")
+      .insert({
+        phone_e164: String(payload.sender || "unknown"),
+        contact_role: "unauthorized",
+        device_id: String(payload.device_id || "af_gateway_1"),
+        direction: "inbound",
+        body: String(payload.snippet || payload.reason || "OOB Security Alert"),
+        intent: "admin_oob",
+        confidence: 1,
+        ai_provider: "heuristic",
+        ai_summary: `BLOCKED OOB ATTEMPT: ${payload.reason}`,
+        ticket_status: "escalated",
+      })
+      .then(() => {});
+    return;
+  }
+
   const sms = payload.sms;
   if (!sms || (!sms.sender && !sms.body)) return;
 
   const dev = payload.device || {};
   const rt = payload.routing || {};
   const eventId = payload.event_id || `in-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const deviceId = dev.device_id || payload.device_id || process.env.GATEWAY_TARGET_DEVICE_ID || "af_gateway_1";
+  const deviceId = dev.gateway_id || payload.gateway_id || process.env.GATEWAY_TARGET_DEVICE_ID || dev.device_id || "af_gateway_1";
+  const senderStr = String(sms.sender || "Unknown");
+  const bodyStr = String(sms.body || "");
 
   _sharedClient
     .from("gateway_inbound_messages")
     .upsert({
       event_id: eventId,
       device_id: String(deviceId),
-      sender: String(sms.sender || "Unknown"),
-      body: String(sms.body || ""),
+      sender: senderStr,
+      body: bodyStr,
       encoding: sms.encoding || "GSM7",
       smsc_timestamp: sms.smsc_timestamp || null,
       carrier: dev.operator || null,
@@ -854,8 +890,34 @@ function handleSharedInboundEvent(payload: any, logger: any): void {
       raw_pdu_hex: sms.raw_pdu_hex || null,
       raw_payload: payload,
     }, { onConflict: "event_id" })
-    .then(({ error }) => {
+    .select("id")
+    .maybeSingle()
+    .then(({ data: inserted, error }) => {
       if (error) logger.warn(`[DeviceGatewayService] gateway_inbound_messages upsert warning: ${error.message}`);
+      if (!_sharedClient) return;
+
+      // 1. Carrier balance / recharge / data bundle auto-parser
+      GatewayAirtimeVendingService.ingestCarrierBalanceSms(
+        _sharedClient,
+        String(deviceId),
+        senderStr,
+        bodyStr,
+        logger
+      ).catch((e) => logger.warn(`[GatewayVending] carrier parse err: ${e.message}`));
+
+      // 2. DeepSeek / Heuristic AI Intent & Support Orchestrator
+      GatewayAiIntentService.processInboundSms(
+        _sharedClient,
+        String(deviceId),
+        senderStr,
+        bodyStr,
+        inserted?.id || null,
+        async (replyTo, replyText, flashFlag, targetDev) => {
+          const svc = new DeviceGatewayService({ logger });
+          await svc.sendSms(replyTo, replyText, { purpose: "ai_support_reply", flash: flashFlag }, 0, targetDev, 0);
+        },
+        logger
+      ).catch((e) => logger.warn(`[GatewayAiIntent] inbound orchestration err: ${e.message}`));
     });
 }
 
@@ -959,11 +1021,25 @@ export class DeviceGatewayService extends TransactionBaseService {
         : "android_gateway_1");
     const deviceId = resolvedDeviceId;
     const formattedPhone = this.normalizePhoneNumber(to);
+    const isFlash = Boolean(metadata?.flash || metadata?.flash_class0 || metadata?.class0);
+    const dlrFlag =
+      typeof metadata?.delivery_report === "boolean"
+        ? metadata.delivery_report
+        : formattedPhone.replace(/\D/g, "").length >= 7;
+    const prio =
+      metadata?.priority === "critical" || metadata?.priority === "bulk"
+        ? metadata.priority
+        : isFlash
+        ? "critical"
+        : "normal";
 
-    // Alphabetical key ordering for canonical string match with Phoenix and Dart jsonEncode
+    // Alphabetical key ordering for canonical string match with Phoenix and ESP32 HMAC verifier
     const payload: Record<string, any> = {
+      delivery_report: dlrFlag,
+      flash: isFlash,
       message,
       phone_number: formattedPhone,
+      priority: prio,
       sim_slot: simSlot,
     };
 
@@ -1239,6 +1315,10 @@ export class DeviceGatewayService extends TransactionBaseService {
     if (deviceId) q = q.eq("device_id", deviceId);
     const { data } = await q;
     return Array.isArray(data) ? data : [];
+  }
+
+  public getSupabaseClient(): SupabaseClient | null {
+    return getSharedSupabaseClient(this.logger_);
   }
 
   public async sendRemoteCommand(

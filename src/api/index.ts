@@ -79,6 +79,7 @@ export default (rootDirectory: string): Router | Router[] => {
 
   // Set up root routes for store and admin endpoints, with appropriate CORS settings
   router.use("/store", cors(storeCorsOptions), bodyParser.json());
+  router.use("/admin/gateway/ota/upload", cors(adminCorsOptions), bodyParser.json({ limit: "12mb" }));
   router.use("/admin", cors(adminCorsOptions), bodyParser.json());
 
   // Pre-handler middleware to harden Paystack webhooks (/paystack/hooks, /store/paystack/hooks, /hooks/paystack)
