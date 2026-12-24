@@ -1400,17 +1400,49 @@ export class DeviceGatewayService extends TransactionBaseService {
     await broadcastCommandEnvelope(envelope, this.logger_);
 
     if (waitForAckMs > 0) {
-      const ack = await new Promise<{ status: string; result?: any; error?: string }>((resolve) => {
-        const timer = setTimeout(() => {
+      let ack = await new Promise<{ status: string; result?: any; error?: string }>((resolve) => {
+        let settled = false;
+        const finish = (v: { status: string; result?: any; error?: string }) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          clearInterval(pollTimer);
           _pendingResolvers.delete(commandId);
-          resolve({ status: "pending" });
-        }, waitForAckMs);
+          resolve(v);
+        };
+        const timer = setTimeout(() => finish({ status: "pending" }), waitForAckMs);
+        // Also poll DB response column (covers 4G LTE REST ACKs & large JSON payloads)
+        const pollTimer = setInterval(async () => {
+          try {
+            const { data } = await client
+              .from("device_command_logs")
+              .select("status, response, error_message")
+              .eq("command_id", commandId)
+              .maybeSingle();
+            if (data && (data.status === "completed" || data.status === "failed" || data.status === "auth_failed")) {
+              finish({ status: data.status, result: data.response, error: data.error_message || undefined });
+            }
+          } catch (_) {}
+        }, 1200);
         _pendingResolvers.set(commandId, (r) => {
           if (r.status === "processing") return;
-          clearTimeout(timer);
-          resolve(r);
+          finish(r);
         });
       });
+
+      if (!ack.result) {
+        try {
+          const { data } = await client
+            .from("device_command_logs")
+            .select("status, response, error_message")
+            .eq("command_id", commandId)
+            .maybeSingle();
+          if (data?.response) {
+            ack = { status: data.status || ack.status, result: data.response, error: data.error_message || ack.error };
+          }
+        } catch (_) {}
+      }
+
       if (ack.status === "failed" || ack.status === "auth_failed") {
         return { success: false, commandId, deviceId, error: ack.error || ack.status };
       }

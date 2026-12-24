@@ -375,6 +375,30 @@ export default function attachGatewayV2Routes(
         localSent = (syncCmd as any).result.local_sent;
       }
       await new Promise((r) => setTimeout(r, 1800));
+      if (localSent.length === 0 && syncCmd?.commandId) {
+        const { data: cmdRow } = await sb
+          .from("device_command_logs")
+          .select("response")
+          .eq("command_id", syncCmd.commandId)
+          .maybeSingle();
+        if (Array.isArray(cmdRow?.response?.local_sent)) {
+          localSent = cmdRow.response.local_sent;
+        }
+      }
+    }
+    if (localSent.length === 0) {
+      const { data: latestSync } = await sb
+        .from("device_command_logs")
+        .select("response")
+        .eq("device_id", deviceId)
+        .eq("action", "sync_inbox_to_cloud")
+        .eq("status", "completed")
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (Array.isArray(latestSync?.response?.local_sent)) {
+        localSent = latestSync.response.local_sent;
+      }
     }
 
     // 2. Run authoritative chronological ledger reconciliation (pair-correlated + exact SMS segment cost)
