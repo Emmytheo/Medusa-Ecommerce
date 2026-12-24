@@ -28,6 +28,7 @@ export interface ParsedCarrierBalance {
   plan_name?: string;
   carrier?: string;
   is_external_recharge?: boolean;
+  carrier_ref?: string;
   usage_warning_pct?: number;
   depleted?: boolean;
 }
@@ -101,6 +102,7 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
 
     const isKnownCarrier =
       s.includes("mtn") ||
+      s.includes("topit") ||
       s.includes("airtel") ||
       s.includes("glo") ||
       s.includes("9mobile") ||
@@ -109,7 +111,7 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
       ["323", "312", "131", "311", "127", "228", "229", "556", "310", "121", "141", "432", "777", "200"].includes(s);
 
     const hasRechargeKeywords =
-      /(?:your recharge of|recharged|credited with|received\s+(?:ngn|n|₦)?\s*[0-9]|data gift|data bundle|data balance|main account balance|active data bundle|share\s*&\s*sell)/i.test(
+      /(?:your recharge of|recharged|credited with|received\s+(?:ngn|n|₦)?\s*[0-9]|amt\s*:\s*(?:ngn|n|₦)\s*[0-9]|data gift|data bundle|data balance|main account balance|active data bundle|share\s*&\s*sell)/i.test(
         low
       );
 
@@ -138,9 +140,9 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
       }
     }
 
-    // 2. External Airtime Recharge / Credit Detection (OPay, Bank, Voucher, MTN Share & Sell)
+    // 2. External Airtime Recharge / Credit Detection (MTN Topit "Amt: N100.00", OPay, Bank, Voucher, Share & Sell)
     const rechMatch = b.match(
-      /(?:recharge(?:d)?\s+(?:of|with)?|top[\s-]?up\s+(?:of)?|credited\s+with|received)\s*(?:NGN|N|₦)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i
+      /(?:recharge(?:d)?\s+(?:of|with)?|top[\s-]?up\s+(?:of)?|credited\s+with|received|amt\s*[:=])\s*(?:NGN|N|₦)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i
     );
     if (rechMatch && rechMatch[1]) {
       const amt = parseFloat(rechMatch[1].replace(/,/g, ""));
@@ -149,6 +151,10 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
         out.is_external_recharge = true;
         out.matched = true;
       }
+    }
+    const refMatch = b.match(/\bref(?:erence)?\s*[:=]\s*([A-Za-z0-9\-_]{6,40})/i);
+    if (refMatch && refMatch[1]) {
+      out.carrier_ref = refMatch[1].trim();
     }
 
     // 3. Data Bundle Depletion / Expiry vs Active Data / External Data Purchase or Gifting
@@ -340,7 +346,7 @@ export class GatewayAirtimeVendingService extends TransactionBaseService {
           amount_ngn: parsed.recharged_airtime_ngn || 0,
           plan_name: isData ? parsed.plan_name || `${parsed.recharged_data_mb} MB External Data` : "External Airtime Recharge",
           provider: "external_sms",
-          provider_ref: `ext-sms-${Date.now()}`,
+          provider_ref: parsed.carrier_ref || `ext-sms-${Date.now()}`,
           status: "completed",
           triggered_by: "external_recharge_detected",
           response_payload: {
